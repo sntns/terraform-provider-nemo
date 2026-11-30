@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/sntns/terraform-provider-nemo/compare/v0.7.0...v0.7.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* build with nemo 0.18.2, which accepts on Swarm the restart a deploy.restart_policy sets ([f5036b7](https://github.com/sntns/terraform-provider-nemo/commit/f5036b714af2e6cdfad01a81c94f982458ccafcb))
+
 ## [0.7.0](https://github.com/sntns/terraform-provider-nemo/compare/v0.6.1...v0.7.0) (2026-11-30)
 
 

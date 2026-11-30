@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/sntns/terraform-provider-nemo/compare/v0.6.1...v0.7.0) (2026-11-30)
+
+
+### Features
+
+* after an install, remove the images of the stack's other versions from its machines ([b13749c](https://github.com/sntns/terraform-provider-nemo/commit/b13749cd619dbca0185917a7e1bfd301bc77d53a))
+
 ## [0.6.1](https://github.com/sntns/terraform-provider-nemo/compare/v0.6.0...v0.6.1) (2026-11-24)
 
 

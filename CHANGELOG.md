@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.2](https://github.com/sntns/terraform-provider-nemo/compare/v0.7.1...v0.7.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* build with nemo 0.20.0, which keeps an image two repositories share ([1a1bdfb](https://github.com/sntns/terraform-provider-nemo/commit/1a1bdfb3a74c6a42e40bc3999fa5834685a22f79))
+
 ## [0.7.1](https://github.com/sntns/terraform-provider-nemo/compare/v0.7.0...v0.7.1) (2026-11-30)
 
 

@@ -21,7 +21,7 @@ Every setting of a stack, with a write-only secret, TLS to the target and a volu
 
 ## Import
 
-A stack nemo deployed is imported by its name, on the environment's Docker, or by the address of its Docker and its name.
+A stack nemo deployed is imported by its name, on the environment's Docker, or by the address of its Docker and its name. It takes the address it reached as its target's, the rest of its target and its installer from the records on the target, and its installations' names and versions. Whoever reaches the target can write these records: an import takes from them no TLS of the address nor kubeconfig, which would be read where Terraform runs, and no bundle nor override, which nemo would load there and give the stack's credentials. The configuration gives them, and the first plan after an import shows them.
 
 In Terraform v1.5.0 and later, and in OpenTofu, with an [`import` block](https://developer.hashicorp.com/terraform/language/import):
 

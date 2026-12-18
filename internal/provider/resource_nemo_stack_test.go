@@ -109,8 +109,9 @@ func TestAccNemoStack_basic(t *testing.T) {
 				ResourceName:      "nemo_stack.test",
 				ImportState:       true,
 				ImportStateVerify: true,
-				// The records keep the parameters nemo resolved, not those the configuration gives.
-				ImportStateVerifyIgnore: []string{"parameters", "manifest"},
+				// The records keep the parameters nemo resolved, not those the configuration gives,
+				// and an import takes of the installations their names and versions alone, so no bundle file to hash.
+				ImportStateVerifyIgnore: []string{"parameters", "manifest", "content_hash", "installations.0.file", "installations.0.repository", "installations.0.override"},
 			},
 			{
 				Config:      config("testAccNemoStack_twin"),

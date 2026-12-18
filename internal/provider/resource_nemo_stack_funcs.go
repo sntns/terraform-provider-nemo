@@ -113,16 +113,29 @@ func objectsAfter(ctx context.Context, manifest stack.Stack, planned types.List,
 
 // refreshInstallations brings the model to the installations its target
 // has: it drops those uninstalled, sets the version deployed of those that
-// give one, and adds those Terraform does not know. A stack just imported
-// gets its target and installer from them too. The installations nemo
-// makes for the objects several bundles share are no bundles: they are
-// left out, and their objects are in objects, with all the others.
+// give one, and adds those Terraform does not know, by their names and
+// versions. A stack just imported gets its target and installer from them
+// too. Whoever reaches the target can write them: the model keeps the
+// address the import reached, and takes no TLS source nor kubeconfig,
+// which would be read where Terraform runs, and no bundle nor override,
+// which nemo would load there and give the stack's credentials when it
+// destroys the stack. The installations nemo makes for the objects several
+// bundles share are no bundles: they are left out, and their objects are
+// in objects, with all the others.
 func refreshInstallations(ctx context.Context, model *nemoStackResourceModel, present []storage.Installation, diags *diag.Diagnostics) {
 	model.Objects = flattenObjects(storage.Objects(present), diags)
 	present = slices.DeleteFunc(slices.Clone(present), storage.Installation.IsObject)
 	if model.Installations == nil && len(present) > 0 {
-		model.Target = flattenTarget(ctx, present[0].Target, diags)
-		model.Installer = flattenInstaller(present[0].Installer)
+		imported, installer := present[0].Target, present[0].Installer
+		imported.Host, imported.Context, imported.TLS = "", "", nil
+		if reached := model.Target; reached != nil {
+			imported.Host, imported.Context = reached.Host.ValueString(), reached.Context.ValueString()
+		}
+		if kubernetes := installer.Kubernetes; kubernetes != nil {
+			installer.Kubernetes = &target.Kubernetes{Namespace: kubernetes.Namespace}
+		}
+		model.Target = flattenTarget(ctx, imported, diags)
+		model.Installer = flattenInstaller(installer)
 		model.PurgeOnDestroy = types.BoolValue(false)
 	}
 	byName := map[string]storage.Installation{}
@@ -147,7 +160,17 @@ func refreshInstallations(ctx context.Context, model *nemoStackResourceModel, pr
 	}
 	for _, installation := range present {
 		if _, unknown := byName[installation.Name]; unknown {
-			installations = append(installations, flattenInstallation(installation))
+			unknown := nemoStackInstallationModel{
+				Name:       types.StringValue(installation.Name),
+				Version:    types.StringNull(),
+				Repository: types.StringNull(),
+				File:       types.StringNull(),
+				Parameters: types.MapNull(types.StringType),
+			}
+			if installation.Bundle.File == "" {
+				unknown.Version = optionalString(deployedVersion(installation))
+			}
+			installations = append(installations, unknown)
 		}
 	}
 	model.Installations = installations

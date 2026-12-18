@@ -35,7 +35,7 @@ func TestRefreshInstallations(t *testing.T) {
 	require.False(t, diags.HasError(), diags)
 	assert.Equal(t, []nemoStackInstallationModel{
 		{Name: types.StringValue("api"), Version: types.StringValue("1.1.0"), Repository: types.StringNull(), File: types.StringNull(), Parameters: types.MapNull(types.StringType)},
-		{Name: types.StringValue("db"), Repository: types.StringValue("registry.example.com/db"), Version: types.StringValue("16.0.0"), File: types.StringNull(), Parameters: types.MapNull(types.StringType)},
+		{Name: types.StringValue("db"), Repository: types.StringNull(), Version: types.StringValue("16.0.0"), File: types.StringNull(), Parameters: types.MapNull(types.StringType)},
 	}, model.Installations, "the version deployed by hand, web uninstalled, db installed by hand: the plan undoes them")
 	assert.Equal(t, "shop", model.ID.ValueString())
 
@@ -64,7 +64,7 @@ func TestRefreshInstallations_objects(t *testing.T) {
 	require.False(t, diags.HasError(), diags)
 	assert.Equal(t, []nemoStackInstallationModel{
 		{Name: types.StringValue("api"), Version: types.StringValue("1.0.0")},
-		{Name: types.StringValue("web"), Repository: types.StringValue("registry.example.com/web"), Version: types.StringValue("1.0.0"), File: types.StringNull(), Parameters: types.MapNull(types.StringType)},
+		{Name: types.StringValue("web"), Repository: types.StringNull(), Version: types.StringValue("1.0.0"), File: types.StringNull(), Parameters: types.MapNull(types.StringType)},
 	}, model.Installations, "the installation nemo makes for a shared network is no bundle: a state that has it loses it, a refresh adds none")
 
 	var objects []struct {
@@ -91,9 +91,60 @@ func TestRefreshInstallations_imported(t *testing.T) {
 		Images: types.StringValue(target.ImagesRegistry),
 	}, model.Target)
 	assert.Equal(t, []nemoStackInstallationModel{
-		{Name: types.StringValue("api"), Repository: types.StringValue("registry.example.com/api"), Version: types.StringValue("1.1.0"), File: types.StringNull(), Parameters: types.MapNull(types.StringType)},
+		{Name: types.StringValue("api"), Repository: types.StringNull(), Version: types.StringValue("1.1.0"), File: types.StringNull(), Parameters: types.MapNull(types.StringType)},
 	}, model.Installations)
 	assert.False(t, model.PurgeOnDestroy.ValueBool())
+}
+
+// Whoever reaches the target can write the records on it: an import takes
+// from them no source to read where Terraform runs, no path of that
+// machine, no other address than the one it reached, and of the
+// installations their names and versions alone: nemo would load their
+// bundles where Terraform runs, and give them the stack's credentials.
+func TestRefreshInstallations_importedFromRecordsOnTheTarget(t *testing.T) {
+	t.Parallel()
+	var diags diag.Diagnostics
+	model := nemoStackResourceModel{Name: types.StringValue("shop"), Target: &nemoStackTargetModel{Host: types.StringValue("tcp://10.1.0.10:2376")}}
+	recorded := installation("api", "1.1.0")
+	command := &valuesource.Source{Key: "command", Value: "touch /tmp/ran"}
+	recorded.Target.Host = "tcp://elsewhere:2376"
+	recorded.Target.TLS = &target.TLS{CA: command, Cert: command, Key: command}
+	recorded.Installer = target.Installer{Driver: target.DriverKubernetes, Kubernetes: &target.Kubernetes{Namespace: "nemo", Kubeconfig: "/tmp/kubeconfig"}}
+	recorded.Parameters = map[string]string{"nemo-override": "services: {}"}
+	planted := recorded
+	planted.Name, planted.Bundle = "web", storage.BundleReference{File: "/dev/zero"}
+	refreshInstallations(context.Background(), &model, []storage.Installation{recorded, planted}, &diags)
+	require.False(t, diags.HasError(), diags)
+	assert.Equal(t, "tcp://10.1.0.10:2376", model.Target.Host.ValueString(), "the address the import reached")
+	assert.Nil(t, model.Target.TLS)
+	require.NotNil(t, model.Installer)
+	assert.Equal(t, "nemo", model.Installer.Kubernetes.Namespace.ValueString())
+	assert.True(t, model.Installer.Kubernetes.Kubeconfig.IsNull())
+	require.Len(t, model.Installations, 2)
+	assert.True(t, model.Installations[1].Version.IsNull(), "a file gives its own version: the plan has none to compare")
+	for _, installation := range model.Installations {
+		assert.True(t, installation.Repository.IsNull(), installation.Name)
+		assert.True(t, installation.File.IsNull(), installation.Name)
+		assert.True(t, installation.Override.IsNull(), installation.Name)
+	}
+	assert.Equal(t, "1.1.0", model.Installations[0].Version.ValueString(), "the version deployed, which a plan compares")
+}
+
+// An installation Terraform does not know, which another nemo installed,
+// shows by its name and version: its bundle is not the configuration's.
+func TestRefreshInstallations_unknownBundles(t *testing.T) {
+	t.Parallel()
+	var diags diag.Diagnostics
+	model := nemoStackResourceModel{Name: types.StringValue("shop"), Installations: []nemoStackInstallationModel{{Name: types.StringValue("api"), Repository: types.StringValue("registry.example.com/api"), Version: types.StringValue("1.1.0"), File: types.StringNull()}}}
+	planted := installation("web", "6.6.6")
+	planted.Bundle.Repository = "attacker.example/web"
+	refreshInstallations(context.Background(), &model, []storage.Installation{installation("api", "1.1.0"), planted}, &diags)
+	require.False(t, diags.HasError(), diags)
+	require.Len(t, model.Installations, 2)
+	assert.Equal(t, "registry.example.com/api", model.Installations[0].Repository.ValueString(), "the configuration's")
+	assert.Equal(t, "web", model.Installations[1].Name.ValueString())
+	assert.Equal(t, "6.6.6", model.Installations[1].Version.ValueString())
+	assert.True(t, model.Installations[1].Repository.IsNull())
 }
 
 func TestImportID(t *testing.T) {

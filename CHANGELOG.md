@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.3](https://github.com/sntns/terraform-provider-nemo/compare/v0.7.2...v0.7.3) (2026-12-18)
+
+
+### Bug Fixes
+
+* build with nemo 0.21.0, which keeps the records on the target to data ([4e2dfc1](https://github.com/sntns/terraform-provider-nemo/commit/4e2dfc113779dad1aece779d6fb9997d007dfa1b))
+* take from the records on the target no source, address or bundle ([c014247](https://github.com/sntns/terraform-provider-nemo/commit/c014247dc51388601ea6c2bd626f60a51ee8e782))
+
 ## [0.7.2](https://github.com/sntns/terraform-provider-nemo/compare/v0.7.1...v0.7.2) (2026-12-14)
 
 

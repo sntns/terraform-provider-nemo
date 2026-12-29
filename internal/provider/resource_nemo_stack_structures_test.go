@@ -1,161 +1,468 @@
 package provider
 
 import (
-	"context"
-	"os"
-	"path/filepath"
+	"slices"
 	"testing"
 
-	"github.com/cnabio/cnab-go/valuesource"
-	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
-	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
-	"github.com/sntns/nemo/pkg/credentials"
-	"github.com/sntns/nemo/pkg/stack"
-	"github.com/sntns/nemo/pkg/storage"
-	"github.com/sntns/nemo/pkg/target"
 )
 
-func source(key, value string) *nemoStackSourceModel {
-	model := &nemoStackSourceModel{Path: types.StringNull(), Env: types.StringNull(), Command: types.StringNull(), Value: types.StringNull(), ValueWO: types.StringNull(), ValueWOVersion: types.StringNull()}
-	switch key {
-	case "value_wo":
-		model.ValueWO = types.StringValue(value)
-	case "path":
-		model.Path = types.StringValue(value)
-	case "env":
-		model.Env = types.StringValue(value)
-	default:
-		model.Value = types.StringValue(value)
+// dockerProviderBlock has what a stack on a Docker takes from the provider
+// block. It also has a cluster, which such a stack does not use.
+const dockerProviderBlock = `{
+	"host": "tcp://10.0.0.1:2376",
+	"tls": {
+		"ca": {"path": "ca.pem"},
+		"cert": {"path": "cert.pem"},
+		"key": {"env": "DOCKER_KEY"}
+	},
+	"kubernetes": {"kubeconfig": {"env": "KUBECONFIG_TEXT"}}
+}`
+
+// shopConfiguration sets every attribute that goes into the manifest of a stack
+// on a Docker.
+const shopConfiguration = `{
+	"name": "shop",
+	"remote": "docker://ghcr.io/shop/{{ .Component }}:{{ .Version }}",
+	"target": {
+		"orchestrator": "swarm",
+		"socket": "/run/user/1000/docker.sock",
+		"images": "load",
+		"volumes": {
+			"data": {
+				"driver": "local",
+				"options": {"type": "nfs", "device": ":/{{.Name}}", "o": null},
+				"provision": {
+					"directory": "{{.Stack}}/{{.Name}}",
+					"volume": {"driver": "local", "options": {"type": "nfs"}}
+				}
+			}
+		}
+	},
+	"installer": {"deadline": "20m"},
+	"parameters": {"region": "eu1"},
+	"parameters_wo": {"admin-password": "s3cret"},
+	"parameters_wo_version": "1",
+	"credentials": {"vendor-token": {"env": "VENDOR_TOKEN"}},
+	"installations": {
+		"api": {
+			"version": "1.4.0",
+			"repository": "ghcr.io/other/api",
+			"parameters": {"log-level": "info", "unset": null},
+			"parameters_wo": {"payment-key": "k1"},
+			"parameters_wo_version": "2",
+			"credentials": {"tls-key": {"value_wo": "k3y", "value_wo_version": "3"}},
+			"dependencies": {"db": "database"},
+			"override": "services: {}\n"
+		},
+		"database": {
+			"external": {
+				"repository": "ghcr.io/shop/postgres",
+				"outputs": {
+					"url": {"value": "postgres://db"},
+					"password": {"command": "read-password"}
+				}
+			}
+		},
+		"worker": {"file": "worker/bundle.json"}
+	}
+}`
+
+func decodeStackModel(t *testing.T, document string) nemoStackResourceModel {
+	t.Helper()
+	var resp resource.SchemaResponse
+	(&nemoStackResource{engine: newTestEngine(t)}).Schema(t.Context(), resource.SchemaRequest{}, &resp)
+	configuration := tfsdk.Config{
+		Schema: resp.Schema,
+		Raw:    decodeValue(t, document, resp.Schema.Type().TerraformType(t.Context())),
+	}
+	var model nemoStackResourceModel
+	diags := configuration.Get(t.Context(), &model)
+	if diags.HasError() {
+		t.Fatal(diags)
 	}
 	return model
 }
 
-func tlsSource(key, value string) *nemoStackTLSSourceModel {
-	given := source(key, value)
-	return &nemoStackTLSSourceModel{Path: given.Path, Env: given.Env, Command: given.Command, Value: given.Value}
-}
-
-func stringMap(values map[string]string) types.Map {
-	return flattenStrings(context.Background(), values, &diag.Diagnostics{})
-}
-
-// shop is a stack as Terraform plans it, with what the configuration
-// leaves out null.
-func shop() nemoStackResourceModel {
-	return nemoStackResourceModel{
-		ID: types.StringUnknown(), Name: types.StringValue("shop"), Manifest: types.StringUnknown(), PurgeOnDestroy: types.BoolValue(false),
-		Target: &nemoStackTargetModel{
-			Orchestrator: types.StringValue(target.Swarm), Host: types.StringValue("tcp://10.1.0.10:2376"), Context: types.StringNull(),
-			Images: types.StringValue(target.ImagesRegistry),
-			TLS:    &nemoStackTLSModel{CA: tlsSource("path", "ca.pem"), Cert: tlsSource("env", "CERT"), Key: tlsSource("value", "key")},
+func TestExpandConfiguration(t *testing.T) {
+	testCases := []struct {
+		name             string
+		providerBlock    string
+		configuration    string
+		expectedManifest string
+	}{
+		{
+			name:          "every attribute, on a Docker",
+			providerBlock: dockerProviderBlock,
+			configuration: shopConfiguration,
+			expectedManifest: `credentials:
+    - name: vendor-token
+      source:
+        env: VENDOR_TOKEN
+installations:
+    - bundle:
+        repository: ghcr.io/other/api
+        version: 1.4.0
+      credentials:
+        - name: tls-key
+          source:
+            value: k3y
+      dependencies:
+        db: database
+      name: api
+      override: |
+        services: {}
+      parameters:
+        log-level: info
+        payment-key:
+            value: k1
+      sensitive:
+        - payment-key
+        - admin-password
+    - external:
+        outputs:
+            password:
+                command: read-password
+            url:
+                value: postgres://db
+        repository: ghcr.io/shop/postgres
+      name: database
+    - bundle:
+        file: worker/bundle.json
+      name: worker
+      sensitive:
+        - admin-password
+installer:
+    deadline: 20m0s
+name: shop
+parameters:
+    admin-password:
+        value: s3cret
+    region: eu1
+remote: docker://ghcr.io/shop/{{ .Component }}:{{ .Version }}
+schemaVersion: 1
+target:
+    host: tcp://10.0.0.1:2376
+    images: load
+    orchestrator: swarm
+    socket: /run/user/1000/docker.sock
+    tls:
+        ca:
+            path: ca.pem
+        cert:
+            path: cert.pem
+        key:
+            env: DOCKER_KEY
+    volumes:
+        data:
+            driver: local
+            options:
+                device: :/{{.Name}}
+                type: nfs
+            provision:
+                directory: '{{.Stack}}/{{.Name}}'
+                volume:
+                    driver: local
+                    options:
+                        type: nfs
+`,
 		},
-		Remote:      types.StringValue("docker://registry.example.com/{{ .Component }}:{{ .Version }}"),
-		Parameters:  types.MapNull(types.StringType),
-		Credentials: map[string]nemoStackSourceModel{"token": *source("env", "TOKEN"), "registry": *source("path", "registry.json")},
-		Installations: []nemoStackInstallationModel{
-			{Name: types.StringValue("api"), Version: types.StringValue("1.2.0"), Repository: types.StringNull(), File: types.StringNull(), Parameters: types.MapNull(types.StringType)},
-			{
-				Name: types.StringValue("web"), Repository: types.StringValue("registry.example.com/web"), Version: types.StringValue("2.0.0"), File: types.StringNull(),
-				Parameters: stringMap(map[string]string{"port": "8080"}),
-			},
+		{
+			name: "every setting, on a cluster",
+			providerBlock: `{
+				"host": "ssh://of-other-stacks",
+				"kubernetes": {"kubeconfig": {"path": "kubeconfig"}, "context": "production"},
+				"installer": {"kubernetes": {"kubeconfig": {"env": "KUBECONFIG_TEXT"}, "context": "tools"}}
+			}`,
+			configuration: `{
+				"name": "shop",
+				"target": {"orchestrator": "kubernetes", "kubernetes": {"context": "staging"}},
+				"installer": {
+					"driver": "kubernetes",
+					"kubernetes": {
+						"namespace": "nemo",
+						"ttl": "2h",
+						"grace_period": "10s",
+						"gill_image": "registry.example.com/gill:1"
+					}
+				},
+				"installations": {"ingress": {"version": "1.0.0"}}
+			}`,
+			expectedManifest: `installations:
+    - bundle:
+        version: 1.0.0
+      name: ingress
+installer:
+    driver: kubernetes
+    kubernetes:
+        context: tools
+        gillImage: registry.example.com/gill:1
+        gracePeriod: 10s
+        kubeconfig:
+            env: KUBECONFIG_TEXT
+        namespace: nemo
+        ttl: 2h
+name: shop
+schemaVersion: 1
+target:
+    kubernetes:
+        context: staging
+        kubeconfig:
+            path: kubeconfig
+    orchestrator: kubernetes
+`,
 		},
+		{
+			name:          "a stack with its own docker context, which has its own TLS",
+			providerBlock: dockerProviderBlock,
+			configuration: `{
+				"name": "shop",
+				"target": {"orchestrator": "compose", "context": "staging"},
+				"installations": {"api": {"version": "1.4.0"}}
+			}`,
+			expectedManifest: `installations:
+    - bundle:
+        version: 1.4.0
+      name: api
+name: shop
+schemaVersion: 1
+target:
+    context: staging
+    orchestrator: compose
+`,
+		},
+		{
+			name:          "a stack without a target, whose installers run on a Docker",
+			providerBlock: `{"host": "ssh://build"}`,
+			configuration: `{
+				"name": "dns",
+				"installations": {"zone": {"version": "1.0.0"}}
+			}`,
+			expectedManifest: `installations:
+    - bundle:
+        version: 1.0.0
+      name: zone
+name: dns
+schemaVersion: 1
+target:
+    host: ssh://build
+`,
+		},
+		{
+			name: "a stack with its own host, which receives the TLS files",
+			providerBlock: `{
+				"host": "tcp://of-other-stacks:2376",
+				"tls": {"ca": {"command": "read-ca"}}
+			}`,
+			configuration: `{
+				"name": "shop",
+				"target": {"orchestrator": "swarm", "host": "tcp://its-own:2376"},
+				"installations": {"api": {"version": "1.4.0"}}
+			}`,
+			expectedManifest: `installations:
+    - bundle:
+        version: 1.4.0
+      name: api
+name: shop
+schemaVersion: 1
+target:
+    host: tcp://its-own:2376
+    orchestrator: swarm
+    tls:
+        ca:
+            command: read-ca
+`,
+		},
+		{
+			name:          "a stack with its own host, which has no TLS",
+			providerBlock: dockerProviderBlock,
+			configuration: `{
+				"name": "shop",
+				"target": {"orchestrator": "swarm", "host": "unix:///var/run/docker.sock"},
+				"installations": {"api": {"version": "1.4.0"}}
+			}`,
+			expectedManifest: `installations:
+    - bundle:
+        version: 1.4.0
+      name: api
+name: shop
+schemaVersion: 1
+target:
+    host: unix:///var/run/docker.sock
+    orchestrator: swarm
+`,
+		},
+		{
+			name: "the docker context of the provider block",
+			providerBlock: `{
+				"context": "production",
+				"tls": {"ca": {"path": "ca.pem"}}
+			}`,
+			configuration: `{
+				"name": "shop",
+				"target": {"orchestrator": "swarm"},
+				"installations": {"api": {"version": "1.4.0"}}
+			}`,
+			expectedManifest: `installations:
+    - bundle:
+        version: 1.4.0
+      name: api
+name: shop
+schemaVersion: 1
+target:
+    context: production
+    orchestrator: swarm
+`,
+		},
+		{
+			name: "the cluster that a stack chooses for its installers",
+			providerBlock: `{
+				"kubernetes": {"kubeconfig": {"value": "text"}, "context": "production"},
+				"installer": {"kubernetes": {"context": "tools"}}
+			}`,
+			configuration: `{
+				"name": "shop",
+				"target": {"orchestrator": "kubernetes"},
+				"installer": {
+					"driver": "kubernetes",
+					"kubernetes": {"namespace": "nemo", "context": "staging"}
+				},
+				"installations": {"ingress": {"version": "1.0.0"}}
+			}`,
+			expectedManifest: `installations:
+    - bundle:
+        version: 1.0.0
+      name: ingress
+installer:
+    driver: kubernetes
+    kubernetes:
+        context: staging
+        namespace: nemo
+name: shop
+schemaVersion: 1
+target:
+    kubernetes:
+        context: production
+        kubeconfig:
+            value: text
+    orchestrator: kubernetes
+`,
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			stack := &nemoStackResource{
+				engine:       newTestEngine(t),
+				providerData: configureProvider(t, testCase.providerBlock),
+			}
+			stackManifest := stack.expandConfiguration(decodeStackModel(t, testCase.configuration))
+			got, err := stackManifest.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != testCase.expectedManifest {
+				t.Errorf("expected\n%s\ngot\n%s", testCase.expectedManifest, got)
+			}
+		})
 	}
 }
 
-func TestExpandStack(t *testing.T) {
-	t.Parallel()
-	var diags diag.Diagnostics
-	model := shop()
-	model.Installations = append(model.Installations, nemoStackInstallationModel{
-		Name: types.StringValue("worker"), Version: types.StringNull(), Repository: types.StringNull(), File: types.StringValue("bundles/worker/bundle.json"), Parameters: types.MapNull(types.StringType),
-		Override: types.StringValue("services: { worker: { environment: { LOG_LEVEL: debug } } }\n"),
-	})
-	manifest := expandStack(context.Background(), model, &diags)
-	require.False(t, diags.HasError(), diags)
-	directory, err := os.Getwd()
-	require.NoError(t, err)
-	require.NoError(t, manifest.Validate())
-	assert.Equal(t, stack.RecordsTarget, manifest.Records, "the records are on the target, for every machine that reaches it")
-	assert.Equal(t, &target.TLS{
-		CA:   &valuesource.Source{Key: "path", Value: filepath.Join(directory, "ca.pem")},
-		Cert: &valuesource.Source{Key: "env", Value: "CERT"},
-		Key:  &valuesource.Source{Key: "value", Value: "key"},
-	}, manifest.Target.TLS)
-	assert.Equal(t, []valuesource.Strategy{
-		{Name: "registry", Source: valuesource.Source{Key: "path", Value: filepath.Join(directory, "registry.json")}},
-		{Name: "token", Source: valuesource.Source{Key: "env", Value: "TOKEN"}},
-	}, manifest.Credentials, "by name, the same manifest each time, its paths absolute as nemo's")
-	assert.Equal(t, filepath.Join(directory, "bundles/worker/bundle.json"), manifest.Installations[2].Bundle.File, "for nemo stack import from anywhere")
-	assert.Equal(t, "services: { worker: { environment: { LOG_LEVEL: debug } } }\n", manifest.Installations[2].Override, "the override, as written")
-	assert.Equal(t, storage.InstallationSpec{
-		Name: "web", Stack: "shop", Parameters: map[string]string{"port": "8080"},
-		Bundle: storage.BundleReference{Repository: "registry.example.com/web", Version: "2.0.0"},
-	}, manifest.Installations[1])
+// The YAML of a manifest does not have the versions of the values.
+func TestExpandValueVersions(t *testing.T) {
+	stack := &nemoStackResource{
+		engine:       newTestEngine(t),
+		providerData: configureProvider(t, dockerProviderBlock),
+	}
+	stackManifest := stack.expandConfiguration(decodeStackModel(t, shopConfiguration))
+	api, isFound := stackManifest.FindInstallation("api")
+	if !isFound {
+		t.Fatal("expected the installation api")
+	}
+	versions := []string{
+		stackManifest.Parameters["admin-password"].Version,
+		api.Parameters["payment-key"].Version,
+		api.Credentials[0].Version,
+		stackManifest.Credentials[0].Version,
+	}
+	if expected := []string{"1", "2", "3", ""}; !slices.Equal(versions, expected) {
+		t.Errorf("expected the versions %q, got %q", expected, versions)
+	}
 }
 
-// The model holds every attribute of the schema, with the types the
-// framework reads them into.
-func TestNemoStackResourceModel_state(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	var resp resource.SchemaResponse
-	NewNemoStackResource().Schema(ctx, resource.SchemaRequest{}, &resp)
-	state := tfsdk.State{Schema: resp.Schema}
-	given := shop()
-	given.Timeouts = timeouts.Value{Object: types.ObjectNull(resp.Schema.Attributes["timeouts"].GetType().(timeouts.Type).AttrTypes)}
-	given.Objects = flattenObjects([]storage.ObjectUse{{Object: storage.Object{Kind: storage.KindNetwork, Name: "shop_mesh"}, Users: []string{"api", "web"}}}, &diag.Diagnostics{})
-	diags := state.Set(ctx, &given)
-	require.False(t, diags.HasError(), diags)
-	var read nemoStackResourceModel
-	diags = state.Get(ctx, &read)
-	require.False(t, diags.HasError(), diags)
-	assert.Equal(t, expandStack(ctx, given, &diags), expandStack(ctx, read, &diags))
-}
-
-func TestFlattenTarget(t *testing.T) {
-	t.Parallel()
-	var diags diag.Diagnostics
-	given := target.Target{Orchestrator: target.Compose, Configuration: target.Configuration{
-		Host: "ssh://deploy@prod-1", TLS: &target.TLS{CA: &valuesource.Source{Key: "path", Value: "/certs/ca.pem"}},
-		Volumes: map[string]target.VolumeType{"data": {VolumeDriver: target.VolumeDriver{Driver: "local", Options: map[string]string{"type": "nfs"}}}},
-	}}
-	flattened := flattenTarget(context.Background(), given, &diags)
-	require.False(t, diags.HasError(), diags)
-	assert.Equal(t, target.ImagesRegistry, flattened.Images.ValueString(), "nemo's default, as the schema's")
-	expected := given
-	expected.Images = target.ImagesRegistry
-	assert.Equal(t, expected, expandTarget(context.Background(), flattened, "/elsewhere", &diags))
-}
-
-// A credential given by value_wo reaches nemo while Terraform applies the
-// configuration, which alone has it; reading and destroying, with the state
-// alone, give nemo its value redacted, as nemo's records keep it.
-func TestWriteOnlyCredentials(t *testing.T) {
-	t.Parallel()
-	writeOnly := nemoStackSourceModel{Path: types.StringNull(), Env: types.StringNull(), Command: types.StringNull(), Value: types.StringNull(), ValueWO: types.StringNull(), ValueWOVersion: types.StringValue("2")}
-	planned := shop()
-	planned.Credentials = map[string]nemoStackSourceModel{"token": *source("env", "TOKEN"), "password": writeOnly}
-	planned.Installations[1].Credentials = map[string]nemoStackSourceModel{"api-key": writeOnly}
-	config := shop()
-	config.Credentials = map[string]nemoStackSourceModel{"token": *source("env", "TOKEN"), "password": *source("value_wo", "hunter2")}
-	config.Installations[1].Credentials = map[string]nemoStackSourceModel{"api-key": *source("value_wo", "k3y")}
-
-	var diags diag.Diagnostics
-	state := expandStack(context.Background(), planned, &diags)
-	assert.Equal(t, valuesource.Source{Key: "value", Value: credentials.Redacted}, state.Credentials[0].Source, "from the state alone")
-
-	copyWriteOnly(&planned, config)
-	applied := expandStack(context.Background(), planned, &diags)
-	require.False(t, diags.HasError(), diags)
-	assert.Equal(t, []valuesource.Strategy{
-		{Name: "password", Source: valuesource.Source{Key: "value", Value: "hunter2"}},
-		{Name: "token", Source: valuesource.Source{Key: "env", Value: "TOKEN"}},
-	}, applied.Credentials)
-	assert.Equal(t, []valuesource.Strategy{{Name: "api-key", Source: valuesource.Source{Key: "value", Value: "k3y"}}}, applied.Installations[1].Credentials)
+// Who can write a state does not choose what is read on the machine that
+// destroys: the state gives no credential, and only the outputs that it holds.
+func TestExpandState(t *testing.T) {
+	stack := &nemoStackResource{
+		engine:       newTestEngine(t),
+		providerData: configureProvider(t, dockerProviderBlock),
+	}
+	stackManifest := stack.expandState(decodeStackModel(t, `{
+		"name": "shop",
+		"remote": "docker://ghcr.io/shop/{{ .Component }}:{{ .Version }}",
+		"target": {"orchestrator": "swarm"},
+		"installer": {"deadline": "20m"},
+		"parameters": {"region": "eu1"},
+		"credentials": {"vendor-token": {"path": "/etc/passwd"}},
+		"installations": {
+			"api": {
+				"version": "1.4.0",
+				"digest": "sha256:aa",
+				"parameters": {"log-level": "info"},
+				"credentials": {"tls-key": {"command": "id"}},
+				"dependencies": {"db": "database"},
+				"override": "services: {}"
+			},
+			"database": {
+				"external": {
+					"repository": "ghcr.io/shop/postgres",
+					"outputs": {
+						"url": {"value": "postgres://db"},
+						"password": {"command": "id"}
+					}
+				}
+			}
+		}
+	}`))
+	got, err := stackManifest.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const expected = `installations:
+    - bundle:
+        digest: sha256:aa
+        version: 1.4.0
+      dependencies:
+        db: database
+      name: api
+      override: 'services: {}'
+      parameters:
+        log-level: info
+    - external:
+        outputs:
+            url:
+                value: postgres://db
+        repository: ghcr.io/shop/postgres
+      name: database
+installer:
+    deadline: 20m0s
+name: shop
+parameters:
+    region: eu1
+remote: docker://ghcr.io/shop/{{ .Component }}:{{ .Version }}
+schemaVersion: 1
+target:
+    host: tcp://10.0.0.1:2376
+    orchestrator: swarm
+    tls:
+        ca:
+            path: ca.pem
+        cert:
+            path: cert.pem
+        key:
+            env: DOCKER_KEY
+`
+	if string(got) != expected {
+		t.Errorf("expected\n%s\ngot\n%s", expected, got)
+	}
 }

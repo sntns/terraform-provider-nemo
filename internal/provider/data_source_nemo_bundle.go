@@ -2,22 +2,26 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
-	"github.com/google/go-containerregistry/pkg/authn"
-	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/hashicorp/go-version"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/sntns/nemo/pkg/engine"
 )
 
-var _ datasource.DataSource = &nemoBundleDataSource{}
+var _ datasource.DataSource = (*nemoBundleDataSource)(nil)
 
-type nemoBundleDataSource struct{}
+// nemoBundleDataSource lists the versions of a bundle in a registry.
+type nemoBundleDataSource struct {
+	engine *engine.Engine
+}
 
 type nemoBundleDataSourceModel struct {
 	Repository        types.String `tfsdk:"repository"`
@@ -26,8 +30,8 @@ type nemoBundleDataSourceModel struct {
 	Versions          types.List   `tfsdk:"versions"`
 }
 
-func NewNemoBundleDataSource() datasource.DataSource {
-	return &nemoBundleDataSource{}
+func NewNemoBundleDataSource(nemoEngine *engine.Engine) datasource.DataSource {
+	return &nemoBundleDataSource{engine: nemoEngine}
 }
 
 func (d *nemoBundleDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -36,89 +40,98 @@ func (d *nemoBundleDataSource) Metadata(_ context.Context, req datasource.Metada
 
 func (d *nemoBundleDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "The versions of a bundle in a registry: its tags that are whole versions, `1.4.0` or `v1.4.0` but not `1.4` nor `latest`, and the latest that matches a constraint, " +
-			"for an installation's `version`. The registry is reached as `docker` reaches it, with the credentials of `docker login`.",
+		MarkdownDescription: "The versions of a bundle in a registry, and the latest one that a constraint allows, for the `version` of an installation. A tag such as `1.4.0` or `v1.4.0` is a version. A tag such as `1.4` or `latest` is not. " +
+			"The provider connects to the registry as the `docker` command does, with the credentials of `docker login`.",
 		Attributes: map[string]schema.Attribute{
 			"repository": schema.StringAttribute{
-				MarkdownDescription: "The bundle's repository, as an installation's `repository`: `ghcr.io/sntns/whoami`.",
 				Required:            true,
+				MarkdownDescription: "The repository of the bundle, such as `ghcr.io/shop/api`.",
 			},
 			"version_constraint": schema.StringAttribute{
-				MarkdownDescription: "The versions to choose from, as Terraform reads a version constraint: `~> 1.4` or `>= 1.2, < 2`. " +
-					"Default: every version but the pre-releases, which only a constraint that names one matches.",
-				Optional: true,
+				Optional:            true,
+				MarkdownDescription: "The versions to choose from, as a version constraint of Terraform, such as `~> 1.4` or `>= 1.2, < 2`. A pre-release is only allowed by a constraint that names one. Default: every version except the pre-releases.",
 			},
 			"version": schema.StringAttribute{
-				MarkdownDescription: "The latest version that matches the constraint, as its tag spells it.",
 				Computed:            true,
+				MarkdownDescription: "The latest version in `versions`.",
 			},
 			"versions": schema.ListAttribute{
-				MarkdownDescription: "Every version that matches the constraint, from the oldest to the latest, as their tags spell them.",
-				ElementType:         types.StringType,
 				Computed:            true,
+				ElementType:         types.StringType,
+				MarkdownDescription: "The versions that the constraint allows, written as their tags, the oldest first.",
 			},
 		},
 	}
 }
 
 func (d *nemoBundleDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
-	var model nemoBundleDataSourceModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &model)...)
+	var state nemoBundleDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	repository, err := name.NewRepository(model.Repository.ValueString())
+	tags, err := d.engine.ListTags(ctx, state.Repository.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Invalid nemo bundle repository", err.Error())
+		resp.Diagnostics.AddAttributeError(path.Root("repository"), "Cannot list the versions of the bundle", err.Error())
 		return
 	}
-	tags, err := remote.List(repository, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
+	versionTags, err := filterVersionTags(tags, state.VersionConstraint.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("nemo bundle versions failed", err.Error())
-		return
-	}
-	versions, err := matchingVersions(tags, model.VersionConstraint.ValueString())
-	if err != nil {
-		resp.Diagnostics.AddError("nemo bundle versions failed", fmt.Sprintf("%s: %s", repository, err))
+		resp.Diagnostics.AddAttributeError(path.Root("version_constraint"), "No version of the bundle", state.Repository.ValueString()+": "+err.Error())
 		return
 	}
 
-	model.Version = types.StringValue(versions[len(versions)-1])
-	list, diags := types.ListValueFrom(ctx, types.StringType, versions)
+	versions, diags := types.ListValueFrom(ctx, types.StringType, versionTags)
 	resp.Diagnostics.Append(diags...)
-	model.Versions = list
-	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
+	state.Versions = versions
+	state.Version = types.StringValue(versionTags[len(versionTags)-1])
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-// matchingVersions are the tags that are whole versions the constraint matches,
-// as Terraform reads a version constraint, from the oldest to the latest,
-// as spelt: a template of {{ .Version }} gives the tag back. A pre-release
-// matches only a constraint that names one; a tag that moves, 1.4 or
-// latest, none.
-func matchingVersions(tags []string, constraint string) ([]string, error) {
-	var matches version.Constraints
+// filterVersionTags returns the tags that are complete versions and that the
+// constraint allows. The oldest version comes first. Without a constraint, it
+// leaves out the pre-releases. It returns an error if no tag remains.
+func filterVersionTags(tags []string, constraint string) ([]string, error) {
+	var constraints version.Constraints
 	if constraint != "" {
-		var err error
-		if matches, err = version.NewConstraint(constraint); err != nil {
+		parsedConstraints, err := version.NewConstraint(constraint)
+		if err != nil {
 			return nil, fmt.Errorf("version_constraint %q: %w", constraint, err)
 		}
+		constraints = parsedConstraints
 	}
-	var versions []*version.Version
+
+	versions := []*version.Version{}
 	for _, tag := range tags {
-		given, err := version.NewVersion(tag)
-		if err != nil || given.String() != strings.TrimPrefix(tag, "v") || (matches == nil && given.Prerelease() != "") || (matches != nil && !matches.Check(given)) {
+		tagVersion, err := version.NewVersion(tag)
+		if err != nil {
 			continue
 		}
-		versions = append(versions, given)
+		// Ignore a tag such as 1.4, which moves from one version to the next,
+		// and a tag such as 01.2.3, which is not a version.
+		if tagVersion.String() != strings.TrimPrefix(tag, "v") {
+			continue
+		}
+		if constraints == nil && tagVersion.Prerelease() != "" {
+			continue
+		}
+		if constraints != nil && !constraints.Check(tagVersion) {
+			continue
+		}
+		versions = append(versions, tagVersion)
+	}
+	if len(versions) == 0 && constraints == nil {
+		return nil, errors.New("no tag is a version. A pre-release needs a version_constraint that names one")
 	}
 	if len(versions) == 0 {
-		return nil, fmt.Errorf("no tag is a version that matches %q", constraint)
+		return nil, fmt.Errorf("no tag is a version allowed by the constraint %q", constraint)
 	}
-	slices.SortStableFunc(versions, func(a, b *version.Version) int { return a.Compare(b) })
-	spelt := make([]string, len(versions))
-	for i, given := range versions {
-		spelt[i] = given.Original()
+
+	slices.SortStableFunc(versions, (*version.Version).Compare)
+	versionTags := []string{}
+	for _, sortedVersion := range versions {
+		versionTags = append(versionTags, sortedVersion.Original())
 	}
-	return spelt, nil
+	return versionTags, nil
 }

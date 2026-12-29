@@ -1,0 +1,402 @@
+package provider
+
+import (
+	"context"
+
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/sntns/nemo/pkg/target"
+)
+
+// These descriptions are used by several attributes.
+const (
+	writeOnlyDescription    = "Terraform stores it neither in a plan nor in a state. It needs Terraform 1.11 or OpenTofu 1.11."
+	valueVersionDescription = "A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value."
+	timeoutDescription      = "The time that the operation may take for all the installations, such as `30m`. After it, what still runs is stopped. Default: no limit, except the `deadline` of each installer."
+)
+
+func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Version: 1,
+		MarkdownDescription: "A stack: CNAB bundles that are installed together on one target, in the order of their dependencies. " +
+			"Each apply installs the new installations, upgrades those that changed, and uninstalls those that were removed from the configuration.",
+		Attributes: map[string]schema.Attribute{
+			"name": schema.StringAttribute{
+				Required:            true,
+				MarkdownDescription: "The name of the stack on its target. If it changes, the stack is replaced: it is destroyed, then created again. Do not use `create_before_destroy`: the create fails if the stack is still there.",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
+			"remote": schema.StringAttribute{
+				Optional:            true,
+				MarkdownDescription: "Where the bundles are, for the installations that only have a `version`. It is a template, where `{{ .Component }}` is the name of the installation and `{{ .Version }}` its version, such as `docker://ghcr.io/shop/{{ .Component }}:{{ .Version }}`.",
+			},
+			"target": schema.SingleNestedAttribute{
+				Optional:            true,
+				MarkdownDescription: "Where the stack runs. A stack whose bundles deploy nothing there, such as DNS records, needs no target: its installers run on the Docker of the provider block.",
+				Attributes: map[string]schema.Attribute{
+					"orchestrator": schema.StringAttribute{
+						Optional:            true,
+						MarkdownDescription: "What deploys the bundles on the target: `compose`, `swarm` or `kubernetes`. The bundles that nemo built need one.",
+						Validators: []validator.String{
+							stringvalidator.OneOf(r.engine.ListOrchestrators()...),
+						},
+					},
+					"host": schema.StringAttribute{
+						Optional:            true,
+						MarkdownDescription: "The address of the Docker of the target: `tcp://`, `ssh://` or `unix://`. With `tcp://`, the TLS files of the provider block are used: this host receives them. If neither `host` nor `context` is set, those of the provider block are used.",
+						Validators: []validator.String{
+							stringvalidator.LengthAtLeast(1),
+							stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("context")),
+						},
+					},
+					"context": schema.StringAttribute{
+						Optional:            true,
+						MarkdownDescription: "The name of a docker context, on the machine where Terraform runs. It is used instead of `host`.",
+						Validators: []validator.String{
+							stringvalidator.LengthAtLeast(1),
+						},
+					},
+					"socket": schema.StringAttribute{
+						Optional:            true,
+						MarkdownDescription: "The path of the Docker socket on the target, for the installers that run there. Set it for a rootless Docker, for example. Default: `/var/run/docker.sock`.",
+						Validators: []validator.String{
+							stringvalidator.LengthAtLeast(1),
+						},
+					},
+					"images": schema.StringAttribute{
+						Optional:            true,
+						MarkdownDescription: "How the target gets the images: `registry` if it pulls them from their registry, or `load` if nemo sends them to it. Default: `registry`.",
+						Validators: []validator.String{
+							stringvalidator.OneOf(target.ImagesRegistry, target.ImagesLoad),
+						},
+					},
+					"volumes": schema.MapNestedAttribute{
+						Optional: true,
+						MarkdownDescription: "How the target creates the volumes of each `x-nemo-volume` type, by type. `options` and `provision.directory` are templates that are rendered for each volume, with `{{.Stack}}`, `{{.Name}}` and `{{.Options}}`. " +
+							"With `provision`, a directory is created in a storage before the volume. Plans and the state show the options: do not put a password in them.",
+						NestedObject: schema.NestedAttributeObject{
+							Attributes: map[string]schema.Attribute{
+								"driver": schema.StringAttribute{
+									Optional:            true,
+									MarkdownDescription: "The volume driver. Default: `local`.",
+								},
+								"options": schema.MapAttribute{
+									Optional:            true,
+									ElementType:         types.StringType,
+									MarkdownDescription: "The options of the volume driver.",
+								},
+								"provision": schema.SingleNestedAttribute{
+									Optional:            true,
+									MarkdownDescription: "A directory to create before each volume, in the storage that the volume mounts.",
+									Attributes: map[string]schema.Attribute{
+										"directory": schema.StringAttribute{
+											Required:            true,
+											MarkdownDescription: "The path of the directory in the storage.",
+										},
+										"volume": schema.SingleNestedAttribute{
+											Required:            true,
+											MarkdownDescription: "The volume that gives access to the storage.",
+											Attributes: map[string]schema.Attribute{
+												"driver": schema.StringAttribute{
+													Optional:            true,
+													MarkdownDescription: "The volume driver. Default: `local`.",
+												},
+												"options": schema.MapAttribute{
+													Optional:            true,
+													ElementType:         types.StringType,
+													MarkdownDescription: "The options of the volume driver.",
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+					"kubernetes": schema.SingleNestedAttribute{
+						Optional:            true,
+						MarkdownDescription: "The settings of the `kubernetes` orchestrator. The kubeconfig is in `kubernetes` of the provider block.",
+						Attributes: map[string]schema.Attribute{
+							"context": schema.StringAttribute{
+								Optional:            true,
+								MarkdownDescription: "The context of the kubeconfig. Default: the one of the provider block, then the current context of the kubeconfig.",
+								Validators: []validator.String{
+									stringvalidator.LengthAtLeast(1),
+								},
+							},
+						},
+					},
+				},
+			},
+			"installer": schema.SingleNestedAttribute{
+				Optional:            true,
+				MarkdownDescription: "How the installers of the bundles run. Default: on the Docker of the target.",
+				Attributes: map[string]schema.Attribute{
+					"driver": schema.StringAttribute{
+						Optional:            true,
+						MarkdownDescription: "What runs the installers: `docker` runs them on the target, and `kubernetes` as Jobs in a cluster. Default: `docker`.",
+						Validators: []validator.String{
+							stringvalidator.OneOf(r.engine.ListDrivers()...),
+						},
+					},
+					"deadline": schema.StringAttribute{
+						Optional:            true,
+						MarkdownDescription: "The time that one installer may run, such as `30m`. After it, nemo stops the installer, and its run has failed. Default: `1h`.",
+						Validators: []validator.String{
+							durationValidator{},
+						},
+					},
+					"kubernetes": schema.SingleNestedAttribute{
+						Optional:            true,
+						MarkdownDescription: "The settings of the `kubernetes` driver. The kubeconfig is in `installer.kubernetes` of the provider block, not in its `kubernetes`.",
+						Attributes: map[string]schema.Attribute{
+							"namespace": schema.StringAttribute{
+								Required:            true,
+								MarkdownDescription: "The namespace of the Jobs.",
+							},
+							"context": schema.StringAttribute{
+								Optional:            true,
+								MarkdownDescription: "The context of the kubeconfig. Default: the one of the provider block, then the current context of the kubeconfig.",
+								Validators: []validator.String{
+									stringvalidator.LengthAtLeast(1),
+								},
+							},
+							"ttl": schema.StringAttribute{
+								Optional:            true,
+								MarkdownDescription: "How long the cluster keeps a Job after its end, such as `2h`. Default: the `deadline`.",
+								Validators: []validator.String{
+									durationValidator{},
+								},
+							},
+							"grace_period": schema.StringAttribute{
+								Optional:            true,
+								MarkdownDescription: "How long an installer has to end when nemo stops it. Default: `30s`.",
+								Validators: []validator.String{
+									durationValidator{},
+								},
+							},
+							"gill_image": schema.StringAttribute{
+								Optional:            true,
+								MarkdownDescription: "The image of gill, for the bundles that nemo did not build, such as a copy in your registry. Default: `ghcr.io/sntns/gill`.",
+							},
+						},
+					},
+				},
+			},
+			"records": schema.StringAttribute{
+				Optional:            true,
+				MarkdownDescription: "Where the records of the stack are, which say what is installed: a folder, such as `./records`, or `s3://BUCKET/PREFIX`. The `nemo` command and other configurations can read them there. Default: the Terraform state, in `records_json`.",
+			},
+
+			// Inputs of every installation
+			"parameters": schema.MapAttribute{
+				Optional:            true,
+				ElementType:         types.StringType,
+				MarkdownDescription: "Parameters, by name, for every installation whose bundle declares them. Those of an installation replace them. The state has their values: put a secret in `parameters_wo`.",
+			},
+			"parameters_wo": schema.MapAttribute{
+				Optional:            true,
+				Sensitive:           true,
+				WriteOnly:           true,
+				ElementType:         types.StringType,
+				MarkdownDescription: "Secret parameters, by name, for every installation whose bundle declares them. Those of an installation replace them. " + writeOnlyDescription,
+				Validators: []validator.Map{
+					otherNamesValidator{otherAttribute: "parameters"},
+				},
+			},
+			"parameters_wo_version": schema.StringAttribute{
+				Optional:            true,
+				MarkdownDescription: valueVersionDescription,
+				Validators: []validator.String{
+					stringvalidator.AlsoRequires(path.MatchRelative().AtParent().AtName("parameters_wo")),
+				},
+			},
+			"credentials": schema.MapNestedAttribute{
+				Optional:            true,
+				MarkdownDescription: "Credentials, by name, for every installation whose bundle declares them. Those of an installation replace them. A destroy only uses those of the provider block.",
+				NestedObject: schema.NestedAttributeObject{
+					Validators: []validator.Object{exactlyOneOfValidator{attributeNames: sourceNames}},
+					Attributes: credentialAttributes(),
+				},
+			},
+
+			// Installations
+			"installations": schema.MapNestedAttribute{
+				Required:            true,
+				MarkdownDescription: "The installations of the stack, by name.",
+				NestedObject: schema.NestedAttributeObject{
+					Validators: []validator.Object{
+						exactlyOneOfValidator{attributeNames: []string{"version", "file", "external"}},
+					},
+					Attributes: map[string]schema.Attribute{
+						"version": schema.StringAttribute{
+							Optional:            true,
+							MarkdownDescription: "The version of the bundle, in `remote` or in `repository`.",
+						},
+						"repository": schema.StringAttribute{
+							Optional:            true,
+							MarkdownDescription: "The repository of the bundle, such as `ghcr.io/shop/api`. It is used instead of `remote`.",
+						},
+						"file": schema.StringAttribute{
+							Optional:            true,
+							MarkdownDescription: "The path of a `bundle.json`, or `oci:` and the path of an OCI layout, on the machine where Terraform runs. It is used instead of `version`.",
+						},
+						"parameters": schema.MapAttribute{
+							Optional:            true,
+							ElementType:         types.StringType,
+							MarkdownDescription: "Parameters of this installation, by name. They replace those of the stack.",
+						},
+						"parameters_wo": schema.MapAttribute{
+							Optional:            true,
+							Sensitive:           true,
+							WriteOnly:           true,
+							ElementType:         types.StringType,
+							MarkdownDescription: "Secret parameters of this installation, by name. They replace those of the stack. " + writeOnlyDescription,
+							Validators: []validator.Map{
+								otherNamesValidator{otherAttribute: "parameters"},
+							},
+						},
+						"parameters_wo_version": schema.StringAttribute{
+							Optional:            true,
+							MarkdownDescription: valueVersionDescription,
+							Validators: []validator.String{
+								stringvalidator.AlsoRequires(path.MatchRelative().AtParent().AtName("parameters_wo")),
+							},
+						},
+						"credentials": schema.MapNestedAttribute{
+							Optional:            true,
+							MarkdownDescription: "Credentials of this installation, by name. They replace those of the stack.",
+							NestedObject: schema.NestedAttributeObject{
+								Validators: []validator.Object{exactlyOneOfValidator{attributeNames: sourceNames}},
+								Attributes: credentialAttributes(),
+							},
+						},
+						"dependencies": schema.MapAttribute{
+							Optional:            true,
+							ElementType:         types.StringType,
+							MarkdownDescription: "The installation that provides each dependency of the bundle, by the name of the dependency in the bundle. It is only needed if several installations can provide it, or if none has the name of the required bundle.",
+						},
+						"override": schema.StringAttribute{
+							Optional:            true,
+							MarkdownDescription: "A compose document, in YAML, that is merged into the compose files of the bundle, such as `file(\"proxy.override.yaml\")`. The bundle must be built by nemo. The document cannot add a service or change an image. If its secrets or its configs read a variable that the bundle does not have, such as `TLS_KEY`, give the value as a credential: `tls-key`.",
+						},
+						"external": schema.SingleNestedAttribute{
+							Optional:            true,
+							MarkdownDescription: "Declares that this installation is provided outside of the stack, such as a managed database. Nothing is deployed for it, and the bundles that require it use the outputs that are given here. If the stack had installed it, it is uninstalled.",
+							Attributes: map[string]schema.Attribute{
+								"repository": schema.StringAttribute{
+									Optional:            true,
+									MarkdownDescription: "The repository of the bundle that this installation replaces, which the other bundles require. It is only needed if the installation does not have the name of that bundle.",
+								},
+								"outputs": schema.MapNestedAttribute{
+									Optional:            true,
+									MarkdownDescription: "The outputs of this installation, by name. Each one is read where Terraform runs, from one source.",
+									NestedObject: schema.NestedAttributeObject{
+										Validators: []validator.Object{exactlyOneOfValidator{attributeNames: sourceNames}},
+										Attributes: sourceAttributes(),
+									},
+								},
+							},
+						},
+						"digest": schema.StringAttribute{
+							Computed:            true,
+							MarkdownDescription: "The digest of the bundle.",
+						},
+						"last_run": schema.StringAttribute{
+							Computed:            true,
+							MarkdownDescription: "How the last run of the installation ended, such as `upgrade succeeded`. A plan that runs the installation shows it as known after apply.",
+						},
+					},
+				},
+			},
+
+			// Operations
+			"remove_volumes_on_destroy": schema.BoolAttribute{
+				Optional:            true,
+				MarkdownDescription: "If true, a destroy also removes the volumes of the stack, with their data. A destroy reads it in the state: apply it before the destroy. Default: false, and the next install uses the volumes again.",
+			},
+			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
+				Create:            true,
+				CreateDescription: timeoutDescription,
+				Update:            true,
+				UpdateDescription: timeoutDescription,
+				Delete:            true,
+				DeleteDescription: timeoutDescription,
+			}),
+
+			// Results
+			"records_json": schema.StringAttribute{
+				Computed:            true,
+				Sensitive:           true,
+				MarkdownDescription: "The records of the stack, in JSON, with the outputs in clear. It is null if `records` is set. To know what is installed, read `installed` and `last_run`.",
+			},
+			"installed": schema.MapAttribute{
+				Computed:            true,
+				ElementType:         types.StringType,
+				MarkdownDescription: "The version of each installation of the records. An installation that was removed from the configuration is also there, until the next apply uninstalls it.",
+			},
+			"outputs": schema.MapAttribute{
+				Computed:            true,
+				Sensitive:           true,
+				ElementType:         outputsElementType,
+				MarkdownDescription: "The outputs of each installed bundle, by installation, such as `nemo_stack.shop.outputs[\"database\"][\"url\"]`.",
+			},
+			"manifest": schema.StringAttribute{
+				Computed:  true,
+				Sensitive: true,
+				MarkdownDescription: "The manifest of the stack, in YAML, for `nemo stack import`. The `nemo` command can then show the services of the stack, their logs and, if `records` is set, what is installed. " +
+					"It has no secret: where the configuration gives a value itself, the manifest names an environment variable to set, such as `SHOP_CREDENTIALS_VENDOR_TOKEN`. Its relative paths stay relative: import it from the folder where Terraform runs.",
+			},
+		},
+	}
+}
+
+// sourceNames has the attributes of sourceAttributes.
+var sourceNames = []string{"env", "path", "command", "value", "value_wo"}
+
+func sourceAttributes() map[string]schema.Attribute {
+	return map[string]schema.Attribute{
+		"env": schema.StringAttribute{
+			Optional:            true,
+			MarkdownDescription: "The name of an environment variable that has the value, where Terraform runs.",
+		},
+		"path": schema.StringAttribute{
+			Optional:            true,
+			MarkdownDescription: "The path of a file that has the value.",
+		},
+		"command": schema.StringAttribute{
+			Optional:            true,
+			MarkdownDescription: "A command that prints the value.",
+		},
+		"value": schema.StringAttribute{
+			Optional:            true,
+			Sensitive:           true,
+			MarkdownDescription: "The value itself. Terraform stores it in the state.",
+		},
+		"value_wo": schema.StringAttribute{
+			Optional:            true,
+			Sensitive:           true,
+			WriteOnly:           true,
+			MarkdownDescription: "The value itself. " + writeOnlyDescription,
+		},
+	}
+}
+
+func credentialAttributes() map[string]schema.Attribute {
+	attributes := sourceAttributes()
+	attributes["value_wo_version"] = schema.StringAttribute{
+		Optional:            true,
+		MarkdownDescription: valueVersionDescription + " It can also be set with the other sources.",
+	}
+	return attributes
+}

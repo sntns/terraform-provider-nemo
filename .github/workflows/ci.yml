@@ -56,10 +56,6 @@ jobs:
   govulncheck:
     name: Vulnerabilities
     runs-on: ubuntu-latest
-    env:
-      # Space-separated, each with why. GO-2026-6941: github.com/qri-io/jsonschema, which cnab-go validates a bundle's
-      # parameters with, has no fixed version, cnab-go's latest included. Remove it once one exists.
-      IGNORED: GO-2026-6941
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,17 +64,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: Fail on a vulnerability the code reaches, but those ignored
-        run: |
-          go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./... || true
-          go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -format json ./... > govulncheck.json
-          reached=$(jq -r 'select(.finding.trace[0].function) | .finding.osv' govulncheck.json | sort -u)
-          left=$(comm -23 <(echo "$reached") <(tr ' ' '\n' <<< "$IGNORED" | sort -u) | sed '/^$/d')
-          if [ -n "$left" ]; then
-            echo "::error::the code reaches $(echo $left)"
-            exit 1
-          fi
-          echo "the code reaches no vulnerability but those ignored: $IGNORED"
+      - name: Fail on a vulnerability the code reaches
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
   workflows:
     name: Workflows
@@ -91,11 +78,25 @@ jobs:
         with:
           advanced-security: false
 
+  # They run a real Terraform or OpenTofu, on fake targets. The provider is
+  # published for each of these systems.
   test:
-    name: Unit tests
+    name: Unit tests (${{ matrix.cli }}, ${{ matrix.os }})
     needs: [lint, docs, govulncheck, workflows]
     if: ${{ !startsWith(github.head_ref, 'release-please--') && !contains(github.event.pull_request.labels.*.name, 'ci/validate-only') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cli: terraform
+            os: ubuntu-latest
+          - cli: tofu
+            os: ubuntu-latest
+          - cli: terraform
+            os: macos-latest
+          - cli: terraform
+            os: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,12 +104,24 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - run: go test -race ./...
+      - if: matrix.cli == 'terraform'
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_wrapper: false
+      - if: matrix.cli == 'tofu'
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_wrapper: false
+      - if: matrix.cli == 'tofu'
+        run: |
+          echo "TF_ACC_TERRAFORM_PATH=$(which tofu)" >> "$GITHUB_ENV"
+          echo "TF_ACC_PROVIDER_HOST=registry.opentofu.org" >> "$GITHUB_ENV"
+      - run: make test
 
   # The provider is published on both registries: each CLI runs the
   # acceptance tests.
   acceptance:
-    name: Acceptance tests
+    name: Acceptance tests (${{ matrix.cli }})
     needs: [lint, docs, govulncheck, workflows]
     if: ${{ !startsWith(github.head_ref, 'release-please--') && !contains(github.event.pull_request.labels.*.name, 'ci/validate-only') }}
     runs-on: ubuntu-latest
@@ -135,9 +148,7 @@ jobs:
         run: |
           echo "TF_ACC_TERRAFORM_PATH=$(which tofu)" >> "$GITHUB_ENV"
           echo "TF_ACC_PROVIDER_HOST=registry.opentofu.org" >> "$GITHUB_ENV"
-      - name: Make the runner's Docker a swarm manager, for the stacks on Swarm
-        run: docker swarm init
-      - name: Deploy, import and destroy stacks on the runner's Docker, with ${{ matrix.cli }}
+      - name: Deploy, move, import and destroy stacks on real Dockers, with ${{ matrix.cli }}
         run: make testacc
 
   binaries:

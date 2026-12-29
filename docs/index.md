@@ -1,56 +1,96 @@
 ---
 page_title: "Provider: nemo"
 description: |-
-  Deploy applications made of containers on Docker, with Compose or Swarm, as versioned nemo bundles: a stack of bundles per resource.
+  Deploy applications made of containers on a Docker, a Swarm or a Kubernetes cluster, as stacks of versioned bundles.
 ---
 
 # nemo Provider
 
-The nemo provider deploys applications made of containers on any Docker host, with [nemo](https://github.com/sntns/nemo): Compose on one machine, Swarm on many, without Kubernetes.
+This provider deploys applications made of containers with [nemo](https://github.com/sntns/nemo).
 
-[nemo](https://github.com/sntns/nemo) turns each compose file into a **bundle**: a versioned [CNAB](https://cnab.io) package of its services, their images pinned by digest, and the installer that deploys them. A **stack** says which bundles go on one target, and with which parameters and credentials. The provider's one resource, [`nemo_stack`](resources/stack), is that stack: each apply installs the bundles it lists, in the order of their dependencies, upgrades those installed and uninstalls those it no longer lists. The data source [`nemo_bundle`](data-sources/bundle) finds the latest version of a bundle in a registry, and [`nemo_stack`](data-sources/stack) reads a stack its target has. With Terraform 1.14, the list resource `nemo_stack` finds every stack of a Docker for `terraform query`.
+- A **bundle** is a package of one compose file: it has a version, the digests of its images, and the program that installs it. nemo builds bundles, and stores them in a registry or in a file. They follow the standard [CNAB](https://cnab.io), so the provider also deploys the bundles of other tools, such as Porter.
+- A **stack** is a list of bundles that are deployed together, with their parameters and their secrets. It is the resource [`nemo_stack`](resources/stack).
+- An **installation** is one bundle of a stack, under the name that the stack gives it.
+- The **target** is the Docker, the Swarm or the Kubernetes cluster where the stack runs.
+- The **installer** is the program of a bundle that installs it, upgrades it and uninstalls it.
+- The **records** say what is installed. nemo needs them to know what to upgrade and what to uninstall. By default, they are in the Terraform state.
+
+You do not need the `nemo` command to deploy: the provider has nemo inside. You only need it to build bundles.
+
+## Example Usage
 
 ```terraform
 terraform {
   required_providers {
     nemo = {
-      source = "sntns/nemo"
+      source  = "sntns/nemo"
+      version = "~> 0.8.0"
     }
   }
 }
 
-# The Docker of every stack whose target gives neither host nor context.
-# Without it, the environment's: DOCKER_HOST, the current docker context, or the local socket.
+# The Docker of the stacks whose target has neither host nor context. Without this host, it is
+# the one that the docker command uses.
 provider "nemo" {
   host = "tcp://10.1.0.10:2376"
+
   tls = {
-    ca   = { path = "certs/ca.pem" }
-    cert = { path = "certs/cert.pem" }
-    key  = { env = "DOCKER_KEY" }
+    ca = {
+      path = "certs/ca.pem"
+    }
+    cert = {
+      path = "certs/cert.pem"
+    }
+    key = {
+      env = "DOCKER_KEY"
+    }
   }
 }
 ```
 
-## What you need
+```terraform
+# Two bundles of a registry, deployed with Swarm on a Docker reached over SSH.
+resource "nemo_stack" "shop" {
+  name   = "shop"
+  remote = "docker://registry.example.com/shop/{{ .Component }}:{{ .Version }}"
 
-- **Bundles**, built from compose files with `nemo bundle build` and kept in an OCI registry, an OCI layout directory or a `bundle.json`. The [getting started guide](guides/getting-started) builds one.
-- **A Docker** the provider reaches: the local socket, `ssh://`, `tcp://` with TLS, or a docker context. The machine Terraform runs on needs no Docker of its own when the target is remote.
+  target = {
+    orchestrator = "swarm"
+    host         = "ssh://deploy@prod-1.example.com"
+  }
 
-The provider embeds nemo's library: deploying needs no nemo CLI, only building bundles does. The records of a stack's installations are kept on its target, so `nemo status` and `nemo logs` work from any machine that imported the stack's `manifest` output.
+  installations = {
+    api = {
+      version = "1.4.0"
+    }
+    frontend = {
+      version = "1.4.0"
+    }
+  }
+}
+```
 
-## Compatibility
+## What goes in the provider block
+
+A destroy does not read the configuration of the resource. Terraform only gives it the state and the provider block. So this block has:
+
+- **the Docker** of the stacks that do not give theirs, and the TLS files of every `tcp://` host;
+- **the kubeconfigs**;
+- **the secrets that a bundle needs to uninstall**. If a bundle only needs its secrets to install, put them in the resource.
+
+Terraform does not write this block in the state.
+
+If you change the Docker here, the stacks are installed on the new one and stay on the former one: see [Moving and removing stacks](guides/moving-stacks).
+
+## Versions
 
 | | Version |
 |---|---|
-| Terraform | 1.0 or later; 1.11 or later for write-only credentials (`value_wo`) |
-| OpenTofu | 1.6 or later; 1.11 or later for write-only credentials (`value_wo`) |
-| Docker Engine on the target | any; in Swarm mode for `swarm`, a cluster [`sntns/swarm`](https://registry.terraform.io/providers/sntns/swarm) can init and manage. nemo's installer brings Compose, the target needs no plugin |
+| Terraform | 1.0 or later. The attributes that end in `_wo` need 1.11, and `terraform query` needs 1.14. |
+| OpenTofu | 1.6 or later. The attributes that end in `_wo` need 1.11. |
+| nemo, to build the bundles | 0.22 or later |
 
-The provider is published on the [Terraform Registry](https://registry.terraform.io/providers/sntns/nemo) and the [OpenTofu Registry](https://search.opentofu.org/provider/sntns/nemo), as `sntns/nemo` on both.
-
-## Connection
-
-The provider's `host` or `context`, with its `tls`, is the Docker of every stack whose `target` gives neither `host` nor `context`: several stacks on one swarm give it once. A stack's own `target.host` or `target.context` comes over it. Changing it moves no stack: the next plan reads them on the new Docker.
+~> **Coming from version 0.7?** This version does not read its states. Read [Upgrading to version 0.8](guides/upgrading-to-0.8) before you change the version.
 
 <!-- schema generated by tfplugindocs -->
 ## Schema
@@ -188,13 +228,13 @@ Optional:
 
 ## Guides
 
-- [Getting started](guides/getting-started): from a compose file to a stack deployed on your Docker.
-- [Secrets](guides/secrets): give credentials from a file, the environment, a command, or as a write-only value.
-- [Swarm with several managers](guides/swarm-records): keep the stack's records on a storage every manager mounts.
-- [Adopting stacks](guides/adopting-stacks): find the stacks a Docker has with `terraform query`, and import them.
+- [Getting started](guides/getting-started): from a compose file to a stack on your Docker.
+- [Secrets](guides/secrets): where to give them, and what the state keeps.
+- [Sharing the records](guides/sharing-records): read a stack from another configuration or with the `nemo` command.
+- [Moving and removing stacks](guides/moving-stacks): another Docker, a machine that no longer exists, the volumes.
+- [Adopting stacks](guides/adopting-stacks): import the stacks that exist.
+- [Upgrading to version 0.8](guides/upgrading-to-0.8)
 
 ## Support
 
-Report a bug or ask for a feature in the [provider's issues](https://github.com/sntns/terraform-provider-nemo/issues); nemo itself is documented in its [repository](https://github.com/sntns/nemo).
-
-Maintained by [Sentiens](https://www.sentiens.fr) ([LinkedIn](https://www.linkedin.com/company/sntns)), by [@ttnlmn](https://github.com/ttnlmn).
+Report a problem in the [issues of the provider](https://github.com/sntns/terraform-provider-nemo/issues). The [documentation of nemo](https://github.com/sntns/nemo/blob/main/docs/README.md) explains bundles and manifests.

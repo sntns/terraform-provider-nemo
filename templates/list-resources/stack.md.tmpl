@@ -1,0 +1,18 @@
+---
+page_title: "{{.Name}} {{.Type}} - {{.ProviderName}}"
+subcategory: ""
+description: |-
+{{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.Name}} ({{.Type}})
+
+{{ .Description | trimspace }}
+
+It needs Terraform 1.14 or later. [Adopting stacks](../guides/adopting-stacks) shows how to use the result.
+
+## Example Usage
+
+{{ tffile "examples/list-resources/nemo_stack/list-resource.tfquery.hcl" }}
+
+{{ .SchemaMarkdown | trimspace }}

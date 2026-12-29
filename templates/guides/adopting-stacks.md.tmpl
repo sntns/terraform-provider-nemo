@@ -2,61 +2,64 @@
 page_title: "Adopting stacks"
 subcategory: "Guides"
 description: |-
-  Find the stacks a Docker has, deployed with nemo or elsewhere, and bring them under Terraform: with terraform query, or an import block.
+  Import the stacks that exist: those of the nemo command, or of another configuration.
 ---
 
 # Adopting stacks
 
-A stack deployed with `nemo up`, or by another Terraform configuration, keeps its records on its target. The provider finds it there, and imports it with its installations.
+An import needs the records of the stack in a shared location: a folder or a bucket. Without them, you can still import a stack by its name alone, but the next apply runs every installer again.
 
-## Import one stack
+## A stack of the nemo command
 
-By its name, on the provider's Docker or the environment's:
+By default, the `nemo` command keeps the records on the machine of its user. Put them in a shared location first. Add `records` to the manifest:
+
+```yaml
+schemaVersion: 1
+name: shop
+records: ./records
+```
+
+Then run `nemo up -f shop.yaml`: it moves them. This folder is relative to the manifest. In Terraform, it is relative to the folder where you run Terraform.
+
+Write the resource with the same `records`, and an `import` block:
 
 ```terraform
 import {
   to = nemo_stack.shop
-  id = "shop"
+  id = "shop,./records"
+}
+
+resource "nemo_stack" "shop" {
+  name    = "shop"
+  records = "./records"
+
+  # The target and the installations of the manifest
 }
 ```
 
-On another Docker, its address then its name, `tcp://10.1.0.10:2376/shop`. With Terraform 1.12 or later, an `identity` gives them apart:
+`terraform plan` shows what the apply will do. An installation that is the same is not run again. Check the address of the Docker before you apply: the import does not know it, and nemo installs the stack on the Docker that it reaches.
 
-```terraform
-import {
-  to       = nemo_stack.shop
-  identity = { name = "shop", host = "tcp://10.1.0.10:2376" }
-}
-```
+Once the stack is imported, you can remove `records`: the next apply moves the records in the Terraform state.
 
-`terraform plan -generate-config-out=shop.tf` then writes its configuration.
+## A stack in the state of another configuration
 
-## Find every stack, with `terraform query`
+Its records are in that state. Set `records` there and apply. Then run `terraform state rm nemo_stack.shop` there, and import the stack here.
 
-With Terraform 1.14 or later, the list resource `nemo_stack` finds every stack a Docker has the records of. In a `.tfquery.hcl` file:
+## All the stacks of a location
 
-```terraform
-list "nemo_stack" "here" {
-  provider         = nemo
-  include_resource = true
+This needs Terraform 1.14 or later. In a file that ends in `.tfquery.hcl`:
 
-  # config {
-  #   host = "ssh://deploy@prod-1.example.com"
-  # }
-}
-```
+{{ tffile "examples/list-resources/nemo_stack/list-resource.tfquery.hcl" }}
 
 ```shell
 terraform query -generate-config-out=stacks.tf
 ```
 
-```console
-list.nemo_stack.here   host=<null>,name=shop    shop
-list.nemo_stack.here   host=<null>,name=hello   hello
-```
+`stacks.tf` has a resource and an `import` block for each stack. Before you apply:
 
-`stacks.tf` gets a `nemo_stack` and an `import` block for each: move them to the configuration, and the next apply imports them. The `config` block takes the `host` or `context` of the Docker, as a stack's `target` does; without it, the provider's.
+- check the bundles: who can write the records chooses them;
+- complete the configuration. It does not have the address of the Docker, the secrets, nor everything that the manifest says.
 
-## What an imported stack keeps
+## Before you destroy
 
-An imported stack gets its target, its installer and its installations from its records. The credentials and the parameters the records keep are those nemo resolved: give them in the configuration, as the stack needs them. The first apply then marks the stack as Terraform's, and nemo changes it only with `--force`.
+An import does not read the configuration, so the state does not say where the stack is installed. Apply once after an import. Before that, a destroy is refused.

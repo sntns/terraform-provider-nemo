@@ -13,20 +13,30 @@ description: |-
 
 {{ tffile "examples/resources/nemo_stack/minimal.tf" }}
 
-Every setting of a stack, with a write-only secret, TLS to the target and a volume type on NFS:
+A stack with records in a bucket, volumes on NFS, a secret that Terraform does not store, and the subnet of its network:
 
 {{ tffile .ExampleFile }}
+
+## What a plan shows
+
+- `installations.NAME.last_run` is known after apply for each installation that the apply runs. The others do not change.
+- `installed` has the versions, before and after.
+- If no attribute shows why an installation is upgraded, such as a secret that changed, a warning says it. Another warning says which networks and volumes are created again or removed.
+
+The plan connects to the Docker and to the registry. It refuses what the apply would refuse, before anything changes. If a value is only known during the apply, such as the address of a machine that the same apply creates, nemo makes its own plan then, and a warning says it.
+
+## If an apply fails
+
+The state keeps what was done. Correct the problem and apply again: nemo continues from there.
+
+If the first apply of a stack fails, Terraform marks the resource as tainted: the next apply uninstalls what was installed, without its volumes, and installs the whole stack again. To continue from what is installed instead, run `terraform untaint nemo_stack.NAME`, then apply.
 
 {{ .SchemaMarkdown | trimspace }}
 
 ## Import
 
-A stack nemo deployed is imported by its name, on the environment's Docker, or by the address of its Docker and its name. It takes the address it reached as its target's, the rest of its target and its installer from the records on the target, and its installations' names and versions. Whoever reaches the target can write these records: an import takes from them no TLS of the address nor kubeconfig, which would be read where Terraform runs, and no bundle nor override, which nemo would load there and give the stack's credentials. The configuration gives them, and the first plan after an import shows them.
-
-In Terraform v1.5.0 and later, and in OpenTofu, with an [`import` block](https://developer.hashicorp.com/terraform/language/import):
+The ID is the name of the stack, a comma, and the location of its records. If you only give the name, nemo cannot read what is installed: the next apply runs every installer again. See [Adopting stacks](../guides/adopting-stacks).
 
 {{ tffile "examples/resources/nemo_stack/import-by-string-id.tf" }}
-
-With the `import` command:
 
 {{ codefile "shell" .ImportFile }}

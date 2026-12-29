@@ -2,80 +2,112 @@
 page_title: "Secrets"
 subcategory: "Guides"
 description: |-
-  Give the credentials of the bundles from a file, the environment, a command, or as a write-only value that neither the plan nor the state keeps.
+  Give the bundles their secrets, and know what Terraform stores.
 ---
 
 # Secrets
 
-A bundle declares **credentials**: the secrets of its compose file. The stack gives each a **source**, read where Terraform runs, when an action needs it.
-
-## Where a credential is given
-
-`credentials` on the stack go to every installation whose bundle declares them; an installation's own `credentials` come over them.
+A bundle declares the secrets that it needs: its **credentials**. For each one, the configuration gives a source, and nemo reads the value where Terraform runs.
 
 ```terraform
 resource "nemo_stack" "shop" {
   # ...
-  credentials = {
-    tls-certificate = { path = "certs/shop.pem" }
+
+  installations = {
+    database = {
+      version = "2.1.0"
+      credentials = {
+        database-password = {
+          env = "SHOP_DATABASE_PASSWORD"
+        }
+      }
+    }
   }
-
-  installations = [
-    {
-      name    = "database"
-      version = "2.1.0"
-      credentials = {
-        database-password = { env = "SHOP_DATABASE_PASSWORD" }
-      }
-    },
-  ]
 }
 ```
 
-## Which source to choose
+## Which source to use
 
-Each credential has one source:
-
-| Source | Read from | The state keeps |
+| Source | The value is | In the state |
 |---|---|---|
-| `path` | a file | its path, and a hash of the value |
-| `env` | an environment variable | its name, and a hash of the value |
-| `command` | the output of a command, such as `vault kv get -field=password secret/shop` | the command, and a hash of the value |
-| `value` | the configuration | the value, as a sensitive attribute |
-| `value_wo` | the configuration, write-only | nothing |
+| `env` | in an environment variable | the name of the variable |
+| `path` | in a file | the path |
+| `command` | what a command prints, such as `vault kv get -field=password secret/shop` | the command |
+| `value_wo` | in the configuration, and Terraform does not store it | nothing |
+| `value` | in the configuration | **the value** |
 
-`path`, `env` and `command` keep the secret out of Terraform: it is read at each plan and each action, on the machine that runs them, and the state keeps only a hash of it, in `content_hash`. A value changed behind the same source, a key rotated in the same variable, changes that hash: the next plan shows an update of the stack, and the apply deploys the new value. On Swarm, the secret is named after the hash of its content: a new value is a new secret, so that plan leaves the stack's `objects` to the apply, which reads the value anew. A command whose output changes at every run, a token minted at each call, plans an update every time. Prefer them when the secret is there already, in a file a CI job mounts, or behind a command of your secret manager.
+- With `command`, nemo runs the command without a shell: quotes, pipes and `$VARIABLES` do not work. For these, write a script and run it: `command = "./read-secret.sh"`.
+- `value_wo` needs Terraform 1.11 or OpenTofu 1.11. It accepts an ephemeral value, such as an ephemeral variable.
+- With `value`, protect the state.
+- nemo takes the value as it is, with its last newline. Write a file with `printf`, and not with `echo`.
+- The provider block has no `value_wo`. It does not need it: Terraform does not store this block, even with `value`.
 
-`value` is the simplest, from a variable or another resource's attribute, but the state then keeps the secret: keep the state encrypted.
+## Where to give it
 
-## Write-only values
+| Where | Who gets it | Also for a destroy |
+|---|---|---|
+| `credentials` of an installation | this installation | no |
+| `credentials` of the stack | each installation whose bundle declares it | no |
+| `credentials` of the provider block | the same, for all the stacks | **yes** |
+| `installations.NAME.credentials` of the provider block | the installations with this name, in all the stacks | **yes** |
 
-`value_wo` takes the value from the configuration and keeps it neither in the plan nor in the state. It needs Terraform 1.11 or OpenTofu 1.11, or later. It takes an ephemeral value, such as an ephemeral variable or an ephemeral resource:
+If a secret is in several places, the first of these wins:
+
+1. the installation, in the resource;
+2. `installations.NAME`, in the provider block;
+3. the stack;
+4. `credentials`, in the provider block.
+
+Terraform does not read the resource during a destroy. If a bundle needs a secret to uninstall, such as the token of an API, give it in the provider block:
 
 ```terraform
-variable "database_password" {
-  type      = string
-  ephemeral = true
-}
-
-resource "nemo_stack" "shop" {
-  # ...
-  installations = [
-    {
-      name    = "database"
-      version = "2.1.0"
-      credentials = {
-        database-password = { value_wo = var.database_password, value_wo_version = "1" }
-      }
-    },
-  ]
+provider "nemo" {
+  credentials = {
+    dns-token = {
+      env = "DNS_TOKEN"
+    }
+  }
 }
 ```
 
-Terraform can't compare a value it doesn't keep: to give a new one, change `value_wo_version` too, and the next apply gives `value_wo` again.
+It is the same for what is not called a destroy, but is one:
 
-## What nemo sees
+- a replacement, such as after a new name or with `-replace`, only has the secrets of the provider block to uninstall;
+- if you remove an installation from the configuration, its own `credentials` go with it. If it needs one to uninstall, give it to the stack or in the provider block first.
 
-The stack's `manifest` output keeps the sources, and redacts `value` and `value_wo`. A nemo that imported it asks for a redacted value when one of its actions needs it, and reads the others from their source, on its own machine.
+If the secret is a parameter, give it in `parameters` of the provider block.
 
-The TLS of a `tcp://` target, `target.tls`, is read from a source in the same way, but has no `value_wo`: every operation of the provider needs it.
+## When a secret changes
+
+nemo keeps a salted digest of each secret, and not the secret. If the value changes, the next plan upgrades the installations that use it, even if the source is the same. A command that prints another value each time, such as a new token, gives an upgrade at each apply.
+
+To decide yourself when it changes, set `value_wo_version`. The installations are then upgraded when this version changes, and not when only the value changes:
+
+```terraform
+        database-password = {
+          value_wo         = var.database_password
+          value_wo_version = "2"
+        }
+```
+
+## Secret parameters
+
+The state has the values of `parameters`, and errors and logs can show them, even if the variable is sensitive. Put a secret parameter in `parameters_wo`:
+
+```terraform
+    api = {
+      version = "1.4.0"
+      parameters = {
+        log-level = "info"
+      }
+      parameters_wo = {
+        webhook-url = var.webhook_url
+      }
+    }
+```
+
+## What the state still has
+
+- `outputs` and `records_json` have the outputs of the bundles in clear, even the sensitive ones.
+- If you set `records`, the outputs are in the records too: protect that location like a state.
+- Plans and the state show the options of the drivers in `target.volumes`, `networks` and `volumes`: do not put a password there.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -17,11 +18,13 @@ import (
 	"github.com/sntns/nemo/pkg/engine"
 	"github.com/sntns/nemo/pkg/engine/enginetest"
 	"github.com/sntns/nemo/pkg/event"
+	"github.com/sntns/nemo/pkg/manifest"
 	"github.com/sntns/nemo/pkg/orchestrator"
 	"github.com/sntns/nemo/pkg/orchestrator/orchestratortest"
 	"github.com/sntns/nemo/pkg/plugin"
 	"github.com/sntns/nemo/pkg/records"
 	"github.com/sntns/nemo/pkg/records/file"
+	"github.com/sntns/nemo/pkg/target"
 )
 
 // fakeWorld has a target, a driver and a registry in memory. nemo built database
@@ -37,11 +40,21 @@ type fakeWorld struct {
 	// currentTarget is what the host of the provider block leads to. It is target
 	// until a test changes it.
 	currentTarget *orchestratortest.FakeTarget
+	// targetsByAddress replaces currentTarget for the tests that write an address in
+	// the resource. A key has the orchestrator and the host, such as "swarm
+	// ssh://vm1". No Docker answers at the other addresses.
+	targetsByAddress map[string]*orchestratortest.FakeTarget
 	// unreachableRun is the installation whose installer runs, but whose result
 	// nemo cannot read, because it lost the connection.
 	unreachableRun string
+	// volumeListCount counts the calls to ListVolumes.
+	volumeListCount int
+	// cannotDeleteRecords is true while the shared records cannot be removed.
+	cannotDeleteRecords bool
 	// isStoreDown is true while the shared records cannot be read.
 	isStoreDown bool
+	// missingDriver is the installer driver that this computer cannot open.
+	missingDriver string
 	// failures are why the installer of an installation fails, by its name.
 	failures map[string]string
 	engine   *engine.Engine
@@ -129,13 +142,35 @@ func newFakeWorld(t *testing.T) *fakeWorld {
 	plugins := enginetest.Plugins(world, world.driver, world.target)
 	// They check the compose files of a bundle, which these bundles do not have.
 	plugins.ProjectValidators = nil
+	world.driver.SetDeployFunc(func(operation driver.Operation) {
+		if operation.Access == nil {
+			return
+		}
+		if operation.Action == "uninstall" {
+			world.findTarget(operation.Access.Environment["DOCKER_HOST"]).UninstallInstallation(operation.Stack, operation.Installation)
+			return
+		}
+		world.findTarget(operation.Access.Environment["DOCKER_HOST"]).DeployInstallation(operation.Stack, operation.Installation)
+	})
 	for name := range plugins.Orchestrators {
 		plugins.Orchestrators[name] = func(config plugin.Config) (orchestrator.Orchestrator, error) {
-			return world.currentTarget.Open(config)
+			address := name + " " + config.Endpoint.String()
+			openedOrchestrator, err := world.findTarget(address).Open(config)
+			if err != nil {
+				return nil, err
+			}
+			return fakeOrchestrator{
+				FakeOrchestrator: openedOrchestrator.(*orchestratortest.FakeOrchestrator),
+				world:            world,
+				address:          address,
+			}, nil
 		}
 	}
 	for name := range plugins.Drivers {
 		plugins.Drivers[name] = func(plugin.Config) (driver.Driver, error) {
+			if name == world.missingDriver {
+				return nil, fmt.Errorf("no Docker for the %s driver", name)
+			}
 			return fakeDriver{FakeDriver: world.driver, world: world}, nil
 		}
 	}
@@ -163,6 +198,45 @@ func (d fakeDriver) Wait(ctx context.Context, runReference driver.RunReference, 
 	return d.FakeDriver.Wait(ctx, runReference, outputPaths)
 }
 
+// fakeOrchestrator counts the calls to ListVolumes.
+type fakeOrchestrator struct {
+	*orchestratortest.FakeOrchestrator
+	world *fakeWorld
+	// address is a key of targetsByAddress.
+	address string
+}
+
+func (o fakeOrchestrator) GetIdentity(ctx context.Context) (target.Identity, error) {
+	if o.world.targetsByAddress != nil && o.world.targetsByAddress[o.address] == nil {
+		return target.Identity{}, fmt.Errorf("cannot connect to %s", o.address)
+	}
+	return o.FakeOrchestrator.GetIdentity(ctx)
+}
+
+func (o fakeOrchestrator) GetAccess(ctx context.Context) (target.Access, error) {
+	access, err := o.FakeOrchestrator.GetAccess(ctx)
+	if o.world.targetsByAddress != nil {
+		access.Environment["DOCKER_HOST"] = o.address
+	}
+	return access, err
+}
+
+// findTarget returns the Docker that an address leads to.
+func (w *fakeWorld) findTarget(address string) *orchestratortest.FakeTarget {
+	addressedTarget := w.targetsByAddress[address]
+	if addressedTarget != nil {
+		return addressedTarget
+	}
+	return w.currentTarget
+}
+
+func (o fakeOrchestrator) ListVolumes(ctx context.Context) ([]target.VolumeSummary, error) {
+	o.world.mu.Lock()
+	o.world.volumeListCount++
+	o.world.mu.Unlock()
+	return o.FakeOrchestrator.ListVolumes(ctx)
+}
+
 // fakeStore is a shared place of records that can be down.
 type fakeStore struct {
 	records.Store
@@ -178,6 +252,13 @@ func (s fakeStore) Get(ctx context.Context) ([]byte, error) {
 	return s.Store.Get(ctx)
 }
 
+func (s fakeStore) Delete(ctx context.Context) error {
+	if s.world.cannotDeleteRecords {
+		return errors.New("403 AccessDenied")
+	}
+	return s.Store.Delete(ctx)
+}
+
 func (w *fakeWorld) setStoreDown(isDown bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -190,6 +271,25 @@ func (w *fakeWorld) setFailure(installationName, message string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.failures[installationName] = message
+}
+
+// newSharedStack returns a stack with a database, whose records are in a folder.
+func newSharedStack(name, folder string) engine.Stack {
+	return engine.Stack{
+		Manifest: &manifest.Manifest{
+			SchemaVersion: manifest.SchemaVersion,
+			Name:          name,
+			Remote:        "docker://registry.example.com/shop/{{ .Component }}:{{ .Version }}",
+			Records:       folder,
+			Target:        manifest.Target{Orchestrator: "swarm"},
+			Installations: []manifest.Installation{
+				{
+					Name:   "database",
+					Bundle: manifest.BundleRef{Version: "16.2.0"},
+				},
+			},
+		},
+	}
 }
 
 func formatInstallerImage(name, version string) string {
@@ -232,10 +332,14 @@ func (w *fakeWorld) ListTags(ctx context.Context, repository string) ([]string, 
 	return w.registry.ListTags(ctx, repository)
 }
 
-// listOperations returns what the installers ran, in order: "install api".
+// listOperations returns what the installers ran, in order, such as "install
+// api". It leaves out the status actions.
 func (w *fakeWorld) listOperations() []string {
 	var operationNames []string
 	for _, operation := range w.driver.Operations() {
+		if operation.Action == "io.cnab.status" {
+			continue
+		}
 		operationNames = append(operationNames, operation.Action+" "+operation.Installation)
 	}
 	return operationNames
@@ -247,4 +351,28 @@ func (w *fakeWorld) newProviderFactories() map[string]func() (tfprotov6.Provider
 	return map[string]func() (tfprotov6.ProviderServer, error){
 		"nemo": providerserver.NewProtocol6WithError(New("test", w.engine)()),
 	}
+}
+
+func (w *fakeWorld) setStatus(installationName, status string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.statuses[installationName] = status
+}
+
+// readRecords reads the records of the stack shop in a shared folder. It returns
+// nil if there are none.
+func (w *fakeWorld) readRecords(t *testing.T, folder string) *records.StackRecords {
+	t.Helper()
+	stack := engine.Stack{
+		Manifest: &manifest.Manifest{
+			SchemaVersion: manifest.SchemaVersion,
+			Name:          "shop",
+			Records:       folder,
+		},
+	}
+	stackRecords, _, err := w.engine.GetRecords(t.Context(), stack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stackRecords
 }

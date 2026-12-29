@@ -2,11 +2,227 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+
+	"github.com/sntns/nemo/pkg/engine"
+	"github.com/sntns/nemo/pkg/errdefs"
+	"github.com/sntns/nemo/pkg/plan"
+	"github.com/sntns/nemo/pkg/records"
+	"github.com/sntns/nemo/pkg/target"
 )
 
-// Update is not written yet.
-func (r *nemoStackResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
-	resp.Diagnostics.AddError("nemo_stack cannot be updated yet", "This version of the provider is under development.")
+// Update applies the plan that ModifyPlan saved in the private state. If the
+// configuration gives another place for the records, it then moves them there.
+func (r *nemoStackResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	// Only the configuration has the write-only values.
+	var configuration nemoStackResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &configuration)...)
+	var plannedState nemoStackResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plannedState)...)
+	var state nemoStackResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(readPrivateTargets(ctx, req.Private, &state)...)
+	encodedPlan, diags := req.Private.GetKey(ctx, privatePlanKey)
+	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privatePlanKey, nil)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// The outputs are known if there is nothing to run and nothing to record. Only
+	// an attribute such as remove_volumes_on_destroy has changed.
+	if !plannedState.Outputs.IsUnknown() {
+		resp.Diagnostics.Append(saveState(ctx, &plannedState, &resp.State, resp.Identity)...)
+		return
+	}
+
+	var reviewedPlan plan.Plan
+	if err := json.Unmarshal(encodedPlan, &reviewedPlan); err != nil {
+		resp.Diagnostics.AddError("nemo: cannot read the plan in the private state", err.Error())
+		return
+	}
+	stack, movedStack, diags := r.findRecords(ctx, configuration, state)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	timeout, diags := configuration.Timeouts.Update(ctx, 0)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	applyContext := ctx
+	if timeout > 0 {
+		timeoutContext, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		applyContext = timeoutContext
+	}
+
+	// Change the stack
+	collector := newEventCollector(newLogContext())
+	result, err := r.engine.Apply(applyContext, stack, &reviewedPlan, engine.ApplyOptions{
+		Events:       collector,
+		CallerInputs: r.providerData.callerInputs,
+	})
+	resp.Diagnostics.Append(collector.buildDiagnostics(result, err)...)
+	if err != nil && errors.Is(applyContext.Err(), context.DeadlineExceeded) {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("timeouts").AtName("update"),
+			"nemo: timeouts.update exceeded",
+			"The operations that were still running were stopped. Apply again to continue, with a longer timeouts.update if needed.",
+		)
+	}
+	if result == nil {
+		return
+	}
+	stack.TargetID = r.findInstalledTarget(ctx, stack, target.ParseIdentity(result.Plan.Target), err == nil)
+	plannedState.lastAppliedTargetID = stack.TargetID
+	plannedState.leftTargetIDs = findLeftTargets(state, stack.TargetID, err == nil)
+
+	// Move the records. If the apply or the move failed, they stay where they are
+	// and the next apply moves them.
+	if movedStack != nil {
+		areRecordsMoved := false
+		if err == nil {
+			movedStack.TargetID = stack.TargetID
+			isMoved, diags := r.moveRecords(applyContext, stack, *movedStack)
+			resp.Diagnostics.Append(diags...)
+			areRecordsMoved = isMoved
+		}
+		if areRecordsMoved {
+			stack = *movedStack
+		} else {
+			plannedState.Records = state.Records
+		}
+	}
+
+	// Save what was done in the state, even after a ^C
+	_, _, diags = r.refreshState(context.WithoutCancel(ctx), stack, &plannedState)
+	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(writePrivateTargets(ctx, resp.Private, plannedState)...)
+	resp.Diagnostics.Append(saveState(ctx, &plannedState, &resp.State, resp.Identity)...)
+}
+
+// findInstalledTarget returns the target that the stack is on after an apply. It
+// is the target of the apply, except if the apply failed before it installed
+// anything on another target than the last one: the stack has not moved.
+func (r *nemoStackResource) findInstalledTarget(ctx context.Context, stack engine.Stack, appliedTargetID records.TargetID, isSuccessful bool) records.TargetID {
+	isOnNoTarget := appliedTargetID.IsZero()
+	if isOnNoTarget {
+		return stack.TargetID
+	}
+	if isSuccessful || stack.TargetID.IsZero() {
+		return appliedTargetID
+	}
+	stackRecords, _, err := r.engine.GetRecords(context.WithoutCancel(ctx), stack)
+	if err == nil && len(listInstallationsOnTarget(stackRecords, appliedTargetID)) == 0 {
+		return stack.TargetID
+	}
+	return appliedTargetID
+}
+
+// findLeftTargets returns the targets that the stack has left after an apply that
+// put it on targetID. After a successful move, the records no longer have the
+// stack on the former target: if they have it again later, it is somebody else's.
+func findLeftTargets(state nemoStackResourceModel, targetID records.TargetID, isSuccessful bool) []records.TargetID {
+	leftTargetIDs := []records.TargetID{}
+	for _, leftTargetID := range state.leftTargetIDs {
+		if leftTargetID != targetID {
+			leftTargetIDs = append(leftTargetIDs, leftTargetID)
+		}
+	}
+	isMoved := !state.lastAppliedTargetID.IsZero() && state.lastAppliedTargetID != targetID
+	if isMoved && !isSuccessful {
+		leftTargetIDs = append(leftTargetIDs, state.lastAppliedTargetID)
+	}
+	return leftTargetIDs
+}
+
+// moveRecords moves the records of the stack to another place. If they are
+// copied, but cannot be removed from the first place, the stack uses the new
+// ones, and there is a warning.
+func (r *nemoStackResource) moveRecords(ctx context.Context, stack, movedStack engine.Stack) (isMoved bool, diags diag.Diagnostics) {
+	collector := newEventCollector(newLogContext())
+	err := r.engine.CopyRecords(ctx, stack, movedStack, engine.CopyRecordsOptions{
+		Events:       collector,
+		RemoveSource: true,
+	})
+	if err == nil {
+		return true, collector.buildDiagnostics(nil, nil)
+	}
+	hasRecordsToCopy, checkErr := r.engine.HasRecordsToCopy(ctx, stack, movedStack)
+	if checkErr != nil || hasRecordsToCopy {
+		return false, collector.buildDiagnostics(nil, err)
+	}
+	diags.AddWarning(
+		fmt.Sprintf("The records of %s were copied, but could not be removed from %s", stack.Manifest.Name, stack.Manifest.Records),
+		err.Error()+"\nRemove them, because they are no longer up to date and the nemo command can still read them there.",
+	)
+	return true, diags
+}
+
+// findRecords returns the stack of a configuration, with its records where they
+// are now. If the configuration gives another place for them, movedStack is the
+// stack with its records in that place. Otherwise, it is nil.
+func (r *nemoStackResource) findRecords(ctx context.Context, configuration, state nemoStackResourceModel) (stack engine.Stack, movedStack *engine.Stack, diags diag.Diagnostics) {
+	configuredStack := newStack(r.expandConfiguration(configuration), configuration.Records, state.RecordsJSON, state.lastAppliedTargetID)
+	if state.Records.ValueString() == configuration.Records.ValueString() {
+		return configuredStack, nil, nil
+	}
+
+	currentStack := newStack(r.expandConfiguration(configuration), state.Records, state.RecordsJSON, state.lastAppliedTargetID)
+	hasRecordsToCopy, err := r.engine.HasRecordsToCopy(ctx, currentStack, configuredStack)
+	if errdefs.IsAlreadyExists(err) {
+		diags.AddAttributeError(
+			path.Root("records"),
+			"nemo: "+err.Error(),
+			"If an interrupted apply moved the records to the new location, the records there are the latest. To use them, run terraform state rm nemo_stack.NAME, then terraform import nemo_stack.NAME "+formatImportID(configuration)+".",
+		)
+		return engine.Stack{}, nil, diags
+	}
+	if err != nil {
+		return engine.Stack{}, nil, convertError(err)
+	}
+	if !hasRecordsToCopy {
+		return configuredStack, nil, nil
+	}
+	diags = r.checkRecordsAreNotShared(ctx, currentStack)
+	if diags.HasError() {
+		return engine.Stack{}, nil, diags
+	}
+	return currentStack, &configuredStack, nil
+}
+
+// checkRecordsAreNotShared returns an error if the stack of another target uses
+// an installation that is on no target, such as a bucket. Its records cannot be
+// moved: only one of the two stacks would have it.
+func (r *nemoStackResource) checkRecordsAreNotShared(ctx context.Context, stack engine.Stack) diag.Diagnostics {
+	stackRecords, _, err := r.engine.GetRecords(ctx, stack)
+	if err != nil {
+		return convertError(err)
+	}
+	var diags diag.Diagnostics
+	if stackRecords == nil {
+		return diags
+	}
+	for _, name := range slices.Sorted(maps.Keys(stackRecords.Installations)) {
+		if stackRecords.IsSharedByTargets(name) {
+			diags.AddAttributeError(
+				path.Root("records"),
+				fmt.Sprintf("The records of %s cannot move: %s is also used by the stack of another Docker", stack.Manifest.Name, name),
+				"Both stacks have their records in "+stack.Manifest.Records+". Keep this location, or uninstall one of the stacks first.",
+			)
+			return diags
+		}
+	}
+	return diags
 }

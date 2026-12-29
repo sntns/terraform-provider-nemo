@@ -1,7 +1,10 @@
 package provider
 
 import (
+	"cmp"
 	"context"
+	"maps"
+	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -35,24 +38,65 @@ func newStack(stackManifest *manifest.Manifest, recordsLocation, recordsJSON typ
 	}
 }
 
+// readSharedRecords reads the records of a stack in a shared place. It returns nil if
+// there are none.
+func readSharedRecords(ctx context.Context, nemoEngine *engine.Engine, stackName, recordsLocation string) (*records.StackRecords, error) {
+	stackRecords, _, err := nemoEngine.GetRecords(ctx, engine.Stack{
+		Manifest: &manifest.Manifest{
+			Name:    stackName,
+			Records: recordsLocation,
+		},
+	})
+	return stackRecords, err
+}
+
+// listInstalledTargets returns the targets where the stack has an installation, sorted
+// by name.
+func listInstalledTargets(stackRecords *records.StackRecords) []records.TargetID {
+	targetIDs := []records.TargetID{}
+	for _, targetID := range stackRecords.ListTargets() {
+		if !targetID.IsZero() && len(listInstallationsOnTarget(stackRecords, targetID)) > 0 {
+			targetIDs = append(targetIDs, targetID)
+		}
+	}
+	slices.SortFunc(targetIDs, func(a, b records.TargetID) int { return cmp.Compare(a.String(), b.String()) })
+	return targetIDs
+}
+
 // refreshState reads the records and sets the attributes of the state that come
 // from them. It is called after an operation that worked, or that did a part of
-// its work. If the records cannot be read, it returns nil and a warning, and
-// these attributes are null until the next refresh: an error would make
-// Terraform install again a stack that is there.
-func (r *nemoStackResource) refreshState(ctx context.Context, stack engine.Stack, state *nemoStackResourceModel) (*records.StackRecords, diag.Diagnostics) {
+// its work. If the records cannot be read, isRefreshed is false: these
+// attributes keep what the plan says, or are null, until the next refresh. This
+// is only a warning, because an error would make Terraform install again a stack
+// that is there.
+func (r *nemoStackResource) refreshState(ctx context.Context, stack engine.Stack, state *nemoStackResourceModel) (stackRecords *records.StackRecords, isRefreshed bool, diags diag.Diagnostics) {
 	stackRecords, _, err := r.engine.GetRecords(ctx, stack)
 	if err != nil {
-		diags := flattenRecords(ctx, stack, nil, state)
-		state.Installed = types.MapNull(types.StringType)
-		state.Outputs = types.MapNull(outputsElementType)
+		setUnknownResultsToNull(state)
 		diags.AddWarning(
 			"The records of "+state.Name.ValueString()+" cannot be read again",
 			err.Error()+"\nThe operation is over. Its results are not in the state until the next refresh.",
 		)
-		return nil, diags
+		return nil, false, diags
 	}
-	return stackRecords, flattenRecords(ctx, stack, stackRecords, state)
+	return stackRecords, true, flattenRecords(ctx, stack, stackRecords, state)
+}
+
+func setUnknownResultsToNull(state *nemoStackResourceModel) {
+	state.RecordsJSON = types.StringNull()
+	state.Outputs = types.MapNull(outputsElementType)
+	if state.Installed.IsUnknown() {
+		state.Installed = types.MapNull(types.StringType)
+	}
+	for name, installation := range state.Installations {
+		if installation.Digest.IsUnknown() {
+			installation.Digest = types.StringNull()
+		}
+		if installation.LastRun.IsUnknown() {
+			installation.LastRun = types.StringNull()
+		}
+		state.Installations[name] = installation
+	}
 }
 
 // flattenRecords sets the attributes of the state that come from the records:
@@ -82,14 +126,42 @@ func flattenRecords(ctx context.Context, stack engine.Stack, stackRecords *recor
 		installation.Digest = types.StringNull()
 		installation.LastRun = types.StringNull()
 		if installation.External == nil && stackRecords != nil && stackRecords.Installations[name] != nil {
-			recordedInstallation := stackRecords.Installations[name]
-			lastRun := recordedInstallation.LastRun()
-			installation.Digest = types.StringValue(recordedInstallation.Bundle.Digest)
-			installation.LastRun = types.StringValue(lastRun.Action + " " + string(lastRun.Status))
+			installation.Digest = types.StringValue(stackRecords.Installations[name].Bundle.Digest)
+			installation.LastRun = flattenLastRun(stackRecords, name)
 		}
 		state.Installations[name] = installation
 	}
 	return diags
+}
+
+// listInstallationsOnTarget returns what the records have on a target: the
+// installations that are there, and those whose installer has no known result,
+// because nemo lost the connection. It leaves out the installations that are on
+// no target, such as a bucket.
+func listInstallationsOnTarget(stackRecords *records.StackRecords, targetID records.TargetID) []string {
+	if stackRecords == nil {
+		return nil
+	}
+	targetRecords := stackRecords.Clone()
+	targetRecords.SelectTarget(targetID)
+	installationNames := []string{}
+	for _, name := range slices.Sorted(maps.Keys(targetRecords.Installations)) {
+		installation := targetRecords.Installations[name]
+		if installation.TargetID() == targetID && (installation.IsPresent() || installation.PendingRun != nil) {
+			installationNames = append(installationNames, name)
+		}
+	}
+	return installationNames
+}
+
+// flattenLastRun returns the last run of an installation, such as "upgrade
+// succeeded". It is null if the installation is not in the records.
+func flattenLastRun(stackRecords *records.StackRecords, installationName string) types.String {
+	if stackRecords == nil || stackRecords.Installations[installationName] == nil {
+		return types.StringNull()
+	}
+	lastRun := stackRecords.Installations[installationName].LastRun()
+	return types.StringValue(lastRun.Action + " " + string(lastRun.Status))
 }
 
 // saveState writes the resource and its identity in the state.

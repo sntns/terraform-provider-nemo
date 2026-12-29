@@ -45,7 +45,11 @@ func (r *nemoStackResource) Create(ctx context.Context, req resource.CreateReque
 		upContext = timeoutContext
 	}
 
-	// Install the stack
+	// Install the bundles of the plan, even if a tag moved since
+	for name, installation := range configuration.Installations {
+		installation.Digest = plannedState.Installations[name].Digest
+		configuration.Installations[name] = installation
+	}
 	stack := newStack(r.expandConfiguration(configuration), configuration.Records, types.StringNull(), records.TargetID{})
 	collector := newEventCollector(newLogContext())
 	result, err := r.engine.Up(upContext, stack, engine.UpOptions{
@@ -58,7 +62,7 @@ func (r *nemoStackResource) Create(ctx context.Context, req resource.CreateReque
 	if result == nil && errdefs.IsAlreadyExists(err) {
 		resp.Diagnostics.AddError(
 			err.Error(),
-			"To manage the existing stack with this resource: terraform import nemo_stack.NAME "+formatImportID(configuration),
+			formatExistingStackAdvice(configuration),
 		)
 		return
 	}
@@ -77,30 +81,27 @@ func (r *nemoStackResource) Create(ctx context.Context, req resource.CreateReque
 	// Save what was done in the state, even after a ^C
 	plannedState.lastAppliedTargetID = target.ParseIdentity(result.Plan.Target)
 	stack.TargetID = plannedState.lastAppliedTargetID
-	stackRecords, diags := r.refreshState(context.WithoutCancel(ctx), stack, &plannedState)
+	stackRecords, isRefreshed, diags := r.refreshState(context.WithoutCancel(ctx), stack, &plannedState)
 	resp.Diagnostics.Append(diags...)
-	manifestText, diags := r.flattenManifest(configuration, result.Plan)
-	resp.Diagnostics.Append(diags...)
-	plannedState.Manifest = manifestText
-
 	if resp.Diagnostics.HasError() {
-		if hasNothingToUninstall(&plannedState, stackRecords) {
+		if isRefreshed && hasNothingToUninstall(stackRecords) {
 			return
 		}
 		resp.Diagnostics.Append(keepVolumesOfTaintedStack(&plannedState, stackRecords)...)
 	}
-	resp.Diagnostics.Append(writePrivateTarget(ctx, resp.Private, plannedState.lastAppliedTargetID)...)
+	resp.Diagnostics.Append(writePrivateTargets(ctx, resp.Private, plannedState)...)
 	resp.Diagnostics.Append(saveState(ctx, &plannedState, &resp.State, resp.Identity)...)
 }
 
+func formatExistingStackAdvice(configuration nemoStackResourceModel) string {
+	return "To manage the existing stack with this resource, run terraform import nemo_stack.NAME " + formatImportID(configuration) + ". " +
+		"If the resource already manages it, because an earlier create failed, run terraform untaint nemo_stack.NAME, then apply."
+}
+
 // hasNothingToUninstall reports whether a create that failed left nothing on the
-// target. It returns false if this is not known: if the records cannot be read,
-// or if nemo lost the connection to an installer.
-func hasNothingToUninstall(state *nemoStackResourceModel, stackRecords *records.StackRecords) bool {
-	areRecordsUnread := state.Installed.IsNull()
-	if areRecordsUnread {
-		return false
-	}
+// target. It returns false if nemo lost the connection to an installer: the
+// result of its run is not known.
+func hasNothingToUninstall(stackRecords *records.StackRecords) bool {
 	if stackRecords == nil {
 		return true
 	}

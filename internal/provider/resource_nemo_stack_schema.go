@@ -42,7 +42,7 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 			},
 			"target": schema.SingleNestedAttribute{
 				Optional:            true,
-				MarkdownDescription: "Where the stack runs. A stack whose bundles deploy nothing there, such as DNS records, needs no target: its installers run on the Docker of the provider block.",
+				MarkdownDescription: "Where the stack runs. If it changes to another Docker or cluster, the stack is replaced: it is uninstalled from the former one, then installed on the new one, without the data of its volumes. Another address of the same one is an update. A change of the provider block replaces nothing: the stack stays on the former one too. A stack whose bundles deploy nothing there, such as DNS records, needs no target: its installers run on the Docker of the provider block.",
 				Attributes: map[string]schema.Attribute{
 					"orchestrator": schema.StringAttribute{
 						Optional:            true,

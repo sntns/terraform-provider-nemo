@@ -65,9 +65,9 @@ list "nemo_stack" "all" {
 terraform query -generate-config-out=stacks.tf
 ```
 
-`stacks.tf` has a resource and an `import` block for each stack. Before you apply:
+`stacks.tf` has a resource and an `import` block for each stack. Before you **plan**:
 
-- check the bundles: who can write the records chooses them;
+- check the bundles: who can write the records chooses them, and a plan already runs those that can give their status;
 - complete the configuration. It does not have the address of the Docker, the secrets, nor everything that the manifest says.
 
 ## Before you destroy

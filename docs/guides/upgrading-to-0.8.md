@@ -43,6 +43,8 @@ terraform apply
 
 nemo finds the volumes by their names and uses them again. If it says that a volume has another declaration, its driver or its options are not the same as before: give the former ones in `volumes`.
 
+An upgrade no longer removes the images of the former versions: remove them yourself. Keep those of the installed versions, because an uninstall runs their installer.
+
 nemo 0.21 kept its records in a volume of the Docker. It is no longer used: `docker volume rm nemo-records-shop`.
 
 ## What changes in the configuration
@@ -51,6 +53,8 @@ nemo 0.21 kept its records in a volume of the Docker. It is no longer used: `doc
 |---|---|
 | `installations = [{ name = "api" }]` | `installations = { api = {} }`: a map, by name |
 | `target.tls` | `tls` in the provider block. Remove it from `target`: Terraform ignores it there, and says nothing |
+| `DOCKER_TLS_VERIFY` and `DOCKER_CERT_PATH` with a `host` | `tls` in the provider block: these variables are now only used with `DOCKER_HOST` |
+| `timeouts.read` | gone: remove it, Terraform ignores it and says nothing |
 | `target.volumes.records` | `records`, a folder or a bucket: see [Sharing the records](sharing-records) |
 | `purge_on_destroy` | `remove_volumes_on_destroy`, only for a destroy: the volumes of an installation that you remove from the configuration now stay |
 | `installer.kubernetes.kubeconfig = "PATH"` | `installer.kubernetes.kubeconfig` in the provider block, with a source |
@@ -60,7 +64,7 @@ nemo 0.21 kept its records in a volume of the Docker. It is no longer used: `doc
 | `id` | `name` |
 | `objects`, `content_hash` | gone: `installed` and `installations.NAME.last_run` say what changes |
 | A dependency that is not in `installations` | add it: nemo no longer adds it for you |
-| A parameter or a credential that no bundle declares | remove it: it is now an error |
+| A parameter or a credential that no bundle declares | remove it: it is now an error in an installation, and a warning in the stack |
 | The import ID `tcp://HOST/shop` | `shop,RECORDS` |
 | `host` and `context` of the data source `nemo_stack` and of the list | `records` |
 

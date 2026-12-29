@@ -28,13 +28,13 @@ resource "nemo_stack" "shop" {
 
 nemo adds the name of the stack: the file is `records/shop/stack.json`. It finds the access keys as the AWS tools do, such as in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. For a store that is not AWS, add its address: `?region=us-east-1&endpoint=https://minio.example.com&use_path_style=true`.
 
-Two clients cannot change the stack at once. For this lock, the store must respect the header `If-None-Match` on a write, as AWS S3 does. A store that ignores it gives no lock, and nemo cannot see it.
+Two clients cannot change the stack at once. This is also true of two resources with the same `name` and the same `records`, such as a `for_each` over several Dockers: give each one its own location, such as `s3://shop-deployments/records/${each.key}`. For this lock, the store must respect the header `If-None-Match` on a write, as AWS S3 does. A store that ignores it gives no lock, and nemo cannot see it.
 
 ## In a folder
 
 `records = "./records"` is relative to the folder where Terraform runs. The path starts with `./`, `../` or `/`.
 
-~> **Protect the records like a Terraform state.** Who can read them reads the outputs of the bundles, even the sensitive ones. Who can write them chooses what a destroy runs on the Docker, with the secrets of the provider block.
+~> **Protect the records like a Terraform state.** Who can read them reads the outputs of the bundles, even the sensitive ones. Who can write them can run a program on the Docker, as soon as somebody makes a plan. This program can receive the secrets of the provider block, and the `docker login` of the user who runs Terraform. They also choose the outputs that the other installations and the data source read.
 
 If you add or change `records` later, the next apply moves the records there.
 

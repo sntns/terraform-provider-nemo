@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
+	"github.com/sntns/nemo/pkg/contract"
 	"github.com/sntns/nemo/pkg/engine"
 	"github.com/sntns/nemo/pkg/errdefs"
 	"github.com/sntns/nemo/pkg/plan"
@@ -391,6 +393,16 @@ func isCauseInAttributes(cause plan.Cause, node plan.Node, state, configuration 
 		return stateInstallation.LastRun.ValueString() == cause.Subject+" "+cause.To
 
 	case plan.CauseParameterChanged:
+		// nemo gives the networks and the volumes to the installer as parameters.
+		switch cause.Subject {
+		case contract.ParameterNetworks:
+			return !reflect.DeepEqual(state.Networks, configuration.Networks)
+		case contract.ParameterVolumes:
+			return !reflect.DeepEqual(state.Volumes, configuration.Volumes)
+		case contract.ParameterVolumeTypes:
+			return !reflect.DeepEqual(getVolumeTypes(state.Target), getVolumeTypes(configuration.Target))
+		}
+
 		// The parameters of an installation replace those of the stack.
 		stateParameter := stateInstallation.Parameters[cause.Subject]
 		if stateParameter.IsNull() {
@@ -410,4 +422,11 @@ func isCauseInAttributes(cause plan.Cause, node plan.Node, state, configuration 
 	default:
 		return false
 	}
+}
+
+func getVolumeTypes(model *stackTargetModel) map[string]volumeTypeModel {
+	if model == nil {
+		return nil
+	}
+	return model.Volumes
 }

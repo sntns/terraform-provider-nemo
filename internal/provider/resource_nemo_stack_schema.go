@@ -193,6 +193,124 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 					},
 				},
 			},
+			"networks": schema.MapNestedAttribute{
+				Optional: true,
+				MarkdownDescription: "Changes to the networks of the bundles, by their key in the bundles. `default` is the network of the services that name none. What is set here is merged over what the bundle declares. " +
+					"If a network changes, it is created again, and the services of the stack on it stop during this time.",
+				NestedObject: schema.NestedAttributeObject{
+					Attributes: map[string]schema.Attribute{
+						"name": schema.StringAttribute{
+							Optional:            true,
+							MarkdownDescription: "The name on the target. Default: `<stack>_<key>`, or the key if `external` is true.",
+						},
+						"external": schema.BoolAttribute{
+							Optional:            true,
+							MarkdownDescription: "If true, the network exists already, and is never created or removed. Only `name` can be set with it.",
+						},
+						"driver": schema.StringAttribute{
+							Optional:            true,
+							MarkdownDescription: "The network driver. It also replaces the options of the bundle.",
+						},
+						"driver_opts": schema.MapAttribute{
+							Optional:            true,
+							ElementType:         types.StringType,
+							MarkdownDescription: "The options of the network driver. Plans and the state show them: do not put a password in them.",
+						},
+						"internal": schema.BoolAttribute{
+							Optional:            true,
+							MarkdownDescription: "If true, the network has no access to the outside.",
+						},
+						"attachable": schema.BoolAttribute{
+							Optional:            true,
+							MarkdownDescription: "If true, containers that are not services can join the network, on a Swarm.",
+						},
+						"enable_ipv4": schema.BoolAttribute{
+							Optional:            true,
+							MarkdownDescription: "Whether the network has IPv4.",
+						},
+						"enable_ipv6": schema.BoolAttribute{
+							Optional:            true,
+							MarkdownDescription: "Whether the network has IPv6.",
+						},
+						"ipam": schema.SingleNestedAttribute{
+							Optional:            true,
+							MarkdownDescription: "How the addresses of the network are given.",
+							Attributes: map[string]schema.Attribute{
+								"driver": schema.StringAttribute{
+									Optional:            true,
+									MarkdownDescription: "What gives the addresses. Default: `default`.",
+								},
+								"options": schema.MapAttribute{
+									Optional:            true,
+									ElementType:         types.StringType,
+									MarkdownDescription: "The options of this driver. Plans and the state show them: do not put a password in them.",
+								},
+								"config": schema.ListNestedAttribute{
+									Optional:            true,
+									MarkdownDescription: "The subnets of the network.",
+									NestedObject: schema.NestedAttributeObject{
+										Attributes: map[string]schema.Attribute{
+											"subnet": schema.StringAttribute{
+												Optional:            true,
+												MarkdownDescription: "The subnet, such as `10.20.0.0/20`.",
+											},
+											"ip_range": schema.StringAttribute{
+												Optional:            true,
+												MarkdownDescription: "The part of the subnet for the containers.",
+											},
+											"gateway": schema.StringAttribute{
+												Optional:            true,
+												MarkdownDescription: "The address of the gateway.",
+											},
+											"aux_addresses": schema.MapAttribute{
+												Optional:            true,
+												ElementType:         types.StringType,
+												MarkdownDescription: "Addresses that Docker must not give, by name.",
+											},
+										},
+									},
+								},
+							},
+						},
+						"labels": schema.MapAttribute{
+							Optional:            true,
+							ElementType:         types.StringType,
+							MarkdownDescription: "Labels to add.",
+						},
+					},
+				},
+			},
+			"volumes": schema.MapNestedAttribute{
+				Optional: true,
+				MarkdownDescription: "Changes to the volumes of the bundles, by their key in the bundles. What is set here is merged over what the bundle declares. " +
+					"A volume that exists keeps its settings, because its data would be lost: such a change is an error. To say how the target creates all the volumes of a type, use `target.volumes`.",
+				NestedObject: schema.NestedAttributeObject{
+					Attributes: map[string]schema.Attribute{
+						"name": schema.StringAttribute{
+							Optional:            true,
+							MarkdownDescription: "The name on the target.",
+						},
+						"external": schema.BoolAttribute{
+							Optional:            true,
+							MarkdownDescription: "If true, the volume exists already, and is never created or removed. Only `name` can be set with it.",
+						},
+						"driver": schema.StringAttribute{
+							Optional:            true,
+							MarkdownDescription: "The volume driver. It replaces the type that the bundle asks for.",
+						},
+						"driver_opts": schema.MapAttribute{
+							Optional:            true,
+							ElementType:         types.StringType,
+							MarkdownDescription: "The options of the volume driver. Plans and the state show them: do not put a password in them.",
+						},
+						"labels": schema.MapAttribute{
+							Optional:            true,
+							ElementType:         types.StringType,
+							MarkdownDescription: "Labels to add.",
+						},
+					},
+				},
+			},
 			"records": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Where the records of the stack are, which say what is installed: a folder, such as `./records`, or `s3://BUCKET/PREFIX`. The `nemo` command and other configurations can read them there. A destroy runs the installers that the records name, and gives them the secrets of the provider block: protect this location like a Terraform state. Default: the Terraform state, in `records_json`.",

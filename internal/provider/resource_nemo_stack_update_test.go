@@ -18,6 +18,7 @@ import (
 	"github.com/sntns/nemo/pkg/event"
 	"github.com/sntns/nemo/pkg/orchestrator/orchestratortest"
 	"github.com/sntns/nemo/pkg/records"
+	"github.com/sntns/nemo/pkg/target"
 )
 
 // twoInstallationsStack is a stack with database and, if the first verb is not
@@ -925,6 +926,79 @@ func TestStackApplyAfterImport(t *testing.T) {
 			{
 				Config: configuration,
 				Check:  world.expectOperations("install database", "install api", "upgrade api"),
+			},
+		},
+	})
+}
+
+// The subnet of the network changes: the plan says that the network is created again. The
+// stack then uses a network that is not its own, and a destroy leaves it.
+func TestStackNetworks(t *testing.T) {
+	newNetwork := func(attributes string) string {
+		return newShopStack("networks = {\n    default = {\n      " + attributes + "\n    }\n  }")
+	}
+	newSubnet := func(subnet string) string {
+		return newNetwork(fmt.Sprintf("ipam = {\n        config = [\n          {\n            subnet = %q\n          },\n        ]\n      }", subnet))
+	}
+	t.Parallel()
+	world := newFakeWorld(t)
+	world.target.AddNetwork("another", target.Network{Name: "shared"})
+	expectNetworks := func(hasOwnNetwork bool) testresource.TestCheckFunc {
+		return func(*terraform.State) error {
+			if world.target.HasNetwork("shop_default") != hasOwnNetwork {
+				return fmt.Errorf("expected the network shop_default: %v, got %v", hasOwnNetwork, !hasOwnNetwork)
+			}
+			if !world.target.HasNetwork("shared") {
+				return errors.New("expected the network shared to stay")
+			}
+			return nil
+		}
+	}
+	countRecreations := func() int {
+		count := 0
+		for _, call := range world.target.Calls() {
+			if strings.HasPrefix(call, "recreate network/shop_default") {
+				count++
+			}
+		}
+		return count
+	}
+	testresource.UnitTest(t, testresource.TestCase{
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		CheckDestroy:             expectNetworks(false),
+		Steps: []testresource.TestStep{
+			{
+				Config: newSubnet("10.20.0.0/20"),
+				Check:  expectNetworks(true),
+			},
+			{
+				Config: newSubnet("10.30.0.0/20"),
+				Check: func(*terraform.State) error {
+					if count := countRecreations(); count != 1 {
+						return fmt.Errorf("expected the network to be created again once, got %d times in %q", count, world.target.Calls())
+					}
+					return nil
+				},
+			},
+			{
+				// A service may still be on the former network for a moment: nemo
+				// removes it with the next change.
+				Config: newNetwork("external = true\n      name = \"shared\""),
+				Check:  expectNetworks(true),
+			},
+			{
+				PreConfig: func() { world.target.AttachToNetwork("shop_default") },
+				Config:    newNetwork("external = true\n      name = \"shared\""),
+				ConfigPlanChecks: testresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("nemo_stack.shop", plancheck.ResourceActionUpdate),
+					},
+				},
+				Check: expectNetworks(false),
+			},
+			{
+				Config:      newNetwork("external = true\n      driver = \"overlay\""),
+				ExpectError: regexp.MustCompile("only name is accepted with external"),
 			},
 		},
 	})

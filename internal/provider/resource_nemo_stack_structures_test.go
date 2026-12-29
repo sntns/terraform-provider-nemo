@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 
@@ -67,6 +68,46 @@ const shopConfiguration = `{
 		},
 		"worker": {"file": "worker/bundle.json"}
 	}
+}`
+
+// networksConfiguration sets every attribute of a network and of a volume.
+const networksConfiguration = `{
+	"name": "shop",
+	"target": {"orchestrator": "swarm"},
+	"networks": {
+		"default": {
+			"driver": "overlay",
+			"driver_opts": {"encrypted": "true", "unset": null},
+			"internal": false,
+			"attachable": true,
+			"enable_ipv4": true,
+			"enable_ipv6": false,
+			"ipam": {
+				"driver": "default",
+				"options": {"foo": "bar"},
+				"config": [
+					{
+						"subnet": "10.20.0.0/20",
+						"ip_range": "10.20.1.0/24",
+						"gateway": "10.20.0.1",
+						"aux_addresses": {"router": "10.20.0.2"}
+					}
+				]
+			},
+			"labels": {"team": "shop"}
+		},
+		"proxy": {"external": true, "name": "shared-proxy"}
+	},
+	"volumes": {
+		"data": {
+			"name": "shop-data",
+			"driver": "local",
+			"driver_opts": {"type": "none", "o": "bind", "device": "/srv/shop/data"},
+			"labels": {"team": "shop"}
+		},
+		"media": {"external": true}
+	},
+	"installations": {"api": {"version": "1.4.0"}}
 }`
 
 func decodeStackModel(t *testing.T, document string) nemoStackResourceModel {
@@ -349,6 +390,56 @@ target:
     orchestrator: kubernetes
 `,
 		},
+		{
+			name:          "networks and volumes",
+			providerBlock: `{}`,
+			configuration: networksConfiguration,
+			expectedManifest: `installations:
+    - bundle:
+        version: 1.4.0
+      name: api
+name: shop
+networks:
+    default:
+        attachable: true
+        driver: overlay
+        driver_opts:
+            encrypted: "true"
+        enable_ipv4: true
+        enable_ipv6: false
+        internal: false
+        ipam:
+            config:
+                - aux_addresses:
+                    router: 10.20.0.2
+                  gateway: 10.20.0.1
+                  ip_range: 10.20.1.0/24
+                  subnet: 10.20.0.0/20
+            driver: default
+            options:
+                foo: bar
+        labels:
+            team: shop
+    proxy:
+        external: true
+        name: shared-proxy
+schemaVersion: 1
+target:
+    orchestrator: swarm
+volumes:
+    data:
+        driver: local
+        driver_opts:
+            device: /srv/shop/data
+            o: bind
+            type: none
+        labels:
+            team: shop
+        name: shop-data
+    media:
+        external: true
+`,
+		},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -365,6 +456,23 @@ target:
 				t.Errorf("expected\n%s\ngot\n%s", testCase.expectedManifest, got)
 			}
 		})
+	}
+}
+
+// A destroy needs them: an external network is not of the stack.
+func TestExpandStateNetworksAndVolumes(t *testing.T) {
+	stack := &nemoStackResource{
+		engine:       newTestEngine(t),
+		providerData: configureProvider(t, `{}`),
+	}
+	model := decodeStackModel(t, networksConfiguration)
+	configuredManifest := stack.expandConfiguration(model)
+	stateManifest := stack.expandState(model)
+	if len(stateManifest.Networks) != 2 || !reflect.DeepEqual(stateManifest.Networks, configuredManifest.Networks) {
+		t.Errorf("expected the networks %+v, got %+v", configuredManifest.Networks, stateManifest.Networks)
+	}
+	if len(stateManifest.Volumes) != 2 || !reflect.DeepEqual(stateManifest.Volumes, configuredManifest.Volumes) {
+		t.Errorf("expected the volumes %+v, got %+v", configuredManifest.Volumes, stateManifest.Volumes)
 	}
 }
 

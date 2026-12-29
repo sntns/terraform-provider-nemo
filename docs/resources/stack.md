@@ -165,8 +165,8 @@ If the first apply of a stack fails, Terraform marks the resource as tainted: th
 - `networks` (Attributes Map) Changes to the networks of the bundles, by their key in the bundles. `default` is the network of the services that name none. What is set here is merged over what the bundle declares. If a network changes, it is created again, and the services of the stack on it stop during this time. (see [below for nested schema](#nestedatt--networks))
 - `parameters` (Map of String) Parameters, by name, for every installation whose bundle declares them. Those of an installation replace them. The state has their values, and errors and logs can show them, even those of a sensitive variable: put a secret in `parameters_wo`.
 - `parameters_wo` (Map of String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Secret parameters, by name, for every installation whose bundle declares them. Those of an installation replace them. Terraform stores it neither in a plan nor in a state. It needs Terraform 1.11 or OpenTofu 1.11.
-- `parameters_wo_version` (String) A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value.
-- `records` (String) Where the records of the stack are, which say what is installed: a folder, such as `./records`, or `s3://BUCKET/PREFIX`. The `nemo` command and other configurations can read them there. A destroy runs the installers that the records name, and gives them the secrets of the provider block: protect this location like a Terraform state. Default: the Terraform state, in `records_json`.
+- `parameters_wo_version` (String) A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value, which is in the state or in `records`: who reads it can find a short value, such as a PIN.
+- `records` (String) Where the records of the stack are, which say what is installed: a folder, such as `./records`, or `s3://BUCKET/PREFIX`. The `nemo` command and other configurations can read them there. Who can write there can run a program on the Docker, even with a plan, and receive the secrets of the provider block and the `docker login` of the user who runs Terraform: protect this location like a Terraform state. Default: the Terraform state, in `records_json`.
 - `remote` (String) Where the bundles are, for the installations that only have a `version`. It is a template, where `{{ .Component }}` is the name of the installation and `{{ .Version }}` its version, such as `docker://ghcr.io/shop/{{ .Component }}:{{ .Version }}`.
 - `remove_volumes_on_destroy` (Boolean) If true, a destroy also removes the volumes of the stack, with their data. A destroy reads it in the state: apply it before the destroy. Default: false, and the next install uses the volumes again.
 - `target` (Attributes) Where the stack runs. If it changes to another Docker or cluster, the stack is replaced: it is uninstalled from the former one, then installed on the new one, without the data of its volumes. Another address of the same one is an update. A change of the provider block replaces nothing: the stack stays on the former one too. A stack whose bundles deploy nothing there, such as DNS records, needs no target: its installers run on the Docker of the provider block. (see [below for nested schema](#nestedatt--target))
@@ -176,6 +176,7 @@ If the first apply of a stack fails, Terraform marks the resource as tainted: th
 ### Read-Only
 
 - `installed` (Map of String) The version of each installation of the records. An installation that was removed from the configuration is also there, until the next apply uninstalls it.
+- `installed_on` (String) The Docker or the cluster where the last apply installed the stack, by its own identity, such as `swarm k2x9`. It is null for a stack that never had a target. After an import, it is null until the first apply.
 - `manifest` (String, Sensitive) The manifest of the stack, in YAML, for `nemo stack import`. The `nemo` command can then show the services of the stack, their logs and, if `records` is set, what is installed. It has no secret: where the configuration gives a value itself, the manifest names an environment variable to set, such as `SHOP_CREDENTIALS_VENDOR_TOKEN`. Its relative paths stay relative: import it from the folder where Terraform runs.
 - `outputs` (Map of Map of String, Sensitive) The outputs of each installed bundle, by installation, such as `nemo_stack.shop.outputs["database"]["url"]`.
 - `records_json` (String, Sensitive) The records of the stack, in JSON, with the outputs in clear. It is null if `records` is set. To know what is installed, read `installed` and `last_run`.
@@ -192,7 +193,7 @@ Optional:
 - `override` (String) A compose document, in YAML, that is merged into the compose files of the bundle, such as `file("proxy.override.yaml")`. The bundle must be built by nemo. The document cannot add a service or change an image. If its secrets or its configs read a variable that the bundle does not have, such as `TLS_KEY`, give the value as a credential: `tls-key`.
 - `parameters` (Map of String) Parameters of this installation, by name. They replace those of the stack. The state has their values, and errors and logs can show them, even those of a sensitive variable: put a secret in `parameters_wo`.
 - `parameters_wo` (Map of String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Secret parameters of this installation, by name. They replace those of the stack. Terraform stores it neither in a plan nor in a state. It needs Terraform 1.11 or OpenTofu 1.11.
-- `parameters_wo_version` (String) A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value.
+- `parameters_wo_version` (String) A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value, which is in the state or in `records`: who reads it can find a short value, such as a PIN.
 - `repository` (String) The repository of the bundle, such as `ghcr.io/shop/api`. It is used instead of `remote`.
 - `version` (String) The version of the bundle, in `remote` or in `repository`.
 
@@ -211,7 +212,7 @@ Optional:
 - `path` (String) The path of a file that has the value.
 - `value` (String, Sensitive) The value itself. Terraform stores it in the state.
 - `value_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) The value itself. Terraform stores it neither in a plan nor in a state. It needs Terraform 1.11 or OpenTofu 1.11.
-- `value_wo_version` (String) A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value. It can also be set with the other sources.
+- `value_wo_version` (String) A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value, which is in the state or in `records`: who reads it can find a short value, such as a PIN. It can also be set with the other sources.
 
 
 <a id="nestedatt--installations--external"></a>
@@ -219,7 +220,7 @@ Optional:
 
 Optional:
 
-- `outputs` (Attributes Map) The outputs of this installation, by name. Each one is read where Terraform runs, from one source. (see [below for nested schema](#nestedatt--installations--external--outputs))
+- `outputs` (Attributes Map) The outputs of this installation, by name. Each one is read where Terraform runs, from one source. A destroy only has those of `value`: if a bundle needs another one to uninstall, give this parameter in the provider block. (see [below for nested schema](#nestedatt--installations--external--outputs))
 - `repository` (String) The repository of the bundle that this installation replaces, which the other bundles require. It is only needed if the installation does not have the name of that bundle.
 
 <a id="nestedatt--installations--external--outputs"></a>
@@ -246,7 +247,7 @@ Optional:
 - `path` (String) The path of a file that has the value.
 - `value` (String, Sensitive) The value itself. Terraform stores it in the state.
 - `value_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) The value itself. Terraform stores it neither in a plan nor in a state. It needs Terraform 1.11 or OpenTofu 1.11.
-- `value_wo_version` (String) A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value. It can also be set with the other sources.
+- `value_wo_version` (String) A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value, which is in the state or in `records`: who reads it can find a short value, such as a PIN. It can also be set with the other sources.
 
 
 <a id="nestedatt--installer"></a>
@@ -254,8 +255,8 @@ Optional:
 
 Optional:
 
-- `deadline` (String) The time that one installer may run, such as `30m`. After it, nemo stops the installer, and its run has failed. Default: `1h`.
-- `driver` (String) What runs the installers: `docker` runs them on the target, and `kubernetes` as Jobs in a cluster. Default: `docker`.
+- `deadline` (String) The time that one installer may run, such as `30m`. After it, nemo stops the installer, and its run has failed. Default: `1h`. An action of a bundle that nemo built also stops after 5 minutes: the parameter `nemo-timeout` of the installation changes this.
+- `driver` (String) What runs the installers: `docker` runs them on the target, and `kubernetes` as Jobs in a cluster. Default: `docker`. If the target is a cluster, `docker` runs them on the Docker that the `docker` command uses where Terraform runs, and not on the one of the provider block.
 - `kubernetes` (Attributes) The settings of the `kubernetes` driver. The kubeconfig is in `installer.kubernetes` of the provider block, not in its `kubernetes`. (see [below for nested schema](#nestedatt--installer--kubernetes))
 
 <a id="nestedatt--installer--kubernetes"></a>

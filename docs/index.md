@@ -99,7 +99,7 @@ If you change the Docker here, the stacks are installed on the new one and stay 
 
 - `context` (String) The name of a docker context, on the machine where Terraform runs. It is used instead of `host`.
 - `credentials` (Attributes Map) Credentials, by name, for every installation of every stack whose bundle declares them. Those of a stack and of its installations replace them. They are the only ones that a destroy can use, with those of `installations` in this block. (see [below for nested schema](#nestedatt--credentials))
-- `host` (String) The address of the Docker of the stacks whose `target` has neither `host` nor `context`: `tcp://`, `ssh://` or `unix://`. Default: the Docker that the `docker` command uses where Terraform runs.
+- `host` (String) The address of the Docker of the stacks whose `target` is not a cluster, and has neither `host` nor `context`: `tcp://`, `ssh://` or `unix://`. Default: the Docker that the `docker` command uses where Terraform runs.
 - `installations` (Attributes Map) Inputs for the installations that have this name, in every stack. They are only needed if two bundles take different values under the same name. (see [below for nested schema](#nestedatt--installations))
 - `installer` (Attributes) How the installers of the bundles run. (see [below for nested schema](#nestedatt--installer))
 - `kubernetes` (Attributes) The cluster of the stacks whose `target.orchestrator` is `kubernetes`. (see [below for nested schema](#nestedatt--kubernetes))

@@ -15,6 +15,7 @@ import (
 
 	"github.com/sntns/nemo/pkg/engine"
 	"github.com/sntns/nemo/pkg/errdefs"
+	"github.com/sntns/nemo/pkg/event"
 	"github.com/sntns/nemo/pkg/plan"
 	"github.com/sntns/nemo/pkg/records"
 	"github.com/sntns/nemo/pkg/target"
@@ -24,9 +25,10 @@ import (
 // Create fails after it has installed something, it saves the stack in the
 // state, and Terraform marks the resource as tainted.
 func (r *nemoStackResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	// Only the configuration has the write-only values.
-	var configuration nemoStackResourceModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &configuration)...)
+	// It has the digests of the plan: the bundles are those of the plan, even if a tag
+	// moved since.
+	configuration, diags := readPlannedConfiguration(ctx, req.Plan, req.Config)
+	resp.Diagnostics.Append(diags...)
 	var plannedState nemoStackResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plannedState)...)
 	if resp.Diagnostics.HasError() {
@@ -45,12 +47,13 @@ func (r *nemoStackResource) Create(ctx context.Context, req resource.CreateReque
 		upContext = timeoutContext
 	}
 
-	// Install the bundles of the plan, even if a tag moved since
-	for name, installation := range configuration.Installations {
-		installation.Digest = plannedState.Installations[name].Digest
-		configuration.Installations[name] = installation
-	}
 	stack := newStack(r.expandConfiguration(configuration), configuration.Records, types.StringNull(), records.TargetID{})
+	// Up makes this check too, but it first saves in the records the runs that it finds on
+	// the target. They may be those of another stack.
+	if err := r.engine.CheckStackIsNew(upContext, stack); errdefs.IsAlreadyExists(err) {
+		resp.Diagnostics.AddError(err.Error(), formatExistingStackAdvice(configuration))
+		return
+	}
 	collector := newEventCollector(newLogContext())
 	result, err := r.engine.Up(upContext, stack, engine.UpOptions{
 		Events:        collector,
@@ -66,7 +69,14 @@ func (r *nemoStackResource) Create(ctx context.Context, req resource.CreateReque
 		)
 		return
 	}
-	resp.Diagnostics.Append(collector.buildDiagnostics(result, err)...)
+	createDiags := collector.buildDiagnostics(result, err)
+	if err != nil && isFullyApplied(result) {
+		// The records could not be saved or unlocked. An error would taint the resource, and
+		// the next apply would install the whole stack again.
+		createDiags = convertToWarnings(createDiags)
+		err = nil
+	}
+	resp.Diagnostics.Append(createDiags...)
 	if err != nil && errors.Is(upContext.Err(), context.DeadlineExceeded) {
 		resp.Diagnostics.AddAttributeError(
 			path.Root("timeouts").AtName("create"),
@@ -79,8 +89,8 @@ func (r *nemoStackResource) Create(ctx context.Context, req resource.CreateReque
 	}
 
 	// Save what was done in the state, even after a ^C
-	plannedState.lastAppliedTargetID = target.ParseIdentity(result.Plan.Target)
-	stack.TargetID = plannedState.lastAppliedTargetID
+	stack.TargetID = target.ParseIdentity(result.Plan.Target)
+	plannedState.InstalledOn = flattenTargetID(stack.TargetID)
 	stackRecords, isRefreshed, diags := r.refreshState(context.WithoutCancel(ctx), stack, &plannedState)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -89,8 +99,25 @@ func (r *nemoStackResource) Create(ctx context.Context, req resource.CreateReque
 		}
 		resp.Diagnostics.Append(keepVolumesOfTaintedStack(&plannedState, stackRecords)...)
 	}
-	resp.Diagnostics.Append(writePrivateTargets(ctx, resp.Private, plannedState)...)
 	resp.Diagnostics.Append(saveState(ctx, &plannedState, &resp.State, resp.Identity)...)
+}
+
+// isFullyApplied reports whether every node of an apply has succeeded.
+func isFullyApplied(result *engine.Result) bool {
+	if result == nil {
+		return false
+	}
+	return !slices.ContainsFunc(result.Nodes, func(node plan.NodeResult) bool {
+		return node.Status != event.Done && node.Status != event.Unchanged
+	})
+}
+
+func convertToWarnings(diags diag.Diagnostics) diag.Diagnostics {
+	var warnings diag.Diagnostics
+	for _, diagnostic := range diags {
+		warnings.AddWarning(diagnostic.Summary(), diagnostic.Detail())
+	}
+	return warnings
 }
 
 func formatExistingStackAdvice(configuration nemoStackResourceModel) string {

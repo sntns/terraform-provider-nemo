@@ -3,6 +3,8 @@ package provider
 import (
 	"context"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/objectvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
@@ -19,7 +21,7 @@ func (p *nemoProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp 
 			// Docker of the stacks
 			"host": schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "The address of the Docker of the stacks whose `target` has neither `host` nor `context`: `tcp://`, `ssh://` or `unix://`. Default: the Docker that the `docker` command uses where Terraform runs.",
+				MarkdownDescription: "The address of the Docker of the stacks whose `target` is not a cluster, and has neither `host` nor `context`: `tcp://`, `ssh://` or `unix://`. Default: the Docker that the `docker` command uses where Terraform runs.",
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
 					stringvalidator.ConflictsWith(path.MatchRoot("context")),
@@ -45,14 +47,20 @@ func (p *nemoProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp 
 					"cert": schema.SingleNestedAttribute{
 						Optional:            true,
 						MarkdownDescription: "The certificate of the client.",
-						Validators:          []validator.Object{exactlyOneOfValidator{attributeNames: providerSourceNames}},
-						Attributes:          providerSourceAttributes(),
+						Validators: []validator.Object{
+							exactlyOneOfValidator{attributeNames: providerSourceNames},
+							objectvalidator.AlsoRequires(path.MatchRelative().AtParent().AtName("key")),
+						},
+						Attributes: providerSourceAttributes(),
 					},
 					"key": schema.SingleNestedAttribute{
 						Optional:            true,
 						MarkdownDescription: "The key of the client.",
-						Validators:          []validator.Object{exactlyOneOfValidator{attributeNames: providerSourceNames}},
-						Attributes:          providerSourceAttributes(),
+						Validators: []validator.Object{
+							exactlyOneOfValidator{attributeNames: providerSourceNames},
+							objectvalidator.AlsoRequires(path.MatchRelative().AtParent().AtName("cert")),
+						},
+						Attributes: providerSourceAttributes(),
 					},
 				},
 			},
@@ -79,6 +87,9 @@ func (p *nemoProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp 
 			"credentials": schema.MapNestedAttribute{
 				Optional:            true,
 				MarkdownDescription: "Credentials, by name, for every installation of every stack whose bundle declares them. Those of a stack and of its installations replace them. They are the only ones that a destroy can use, with those of `installations` in this block.",
+				Validators: []validator.Map{
+					mapvalidator.NoNullValues(),
+				},
 				NestedObject: schema.NestedAttributeObject{
 					Validators: []validator.Object{exactlyOneOfValidator{attributeNames: providerSourceNames}},
 					Attributes: providerSourceAttributes(),
@@ -93,11 +104,17 @@ func (p *nemoProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp 
 			"installations": schema.MapNestedAttribute{
 				Optional:            true,
 				MarkdownDescription: "Inputs for the installations that have this name, in every stack. They are only needed if two bundles take different values under the same name.",
+				Validators: []validator.Map{
+					mapvalidator.NoNullValues(),
+				},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"credentials": schema.MapNestedAttribute{
 							Optional:            true,
 							MarkdownDescription: "Credentials of the installation, by name. They replace those that the stack gives to all its installations, and those that the stack gives to this installation replace them.",
+							Validators: []validator.Map{
+								mapvalidator.NoNullValues(),
+							},
 							NestedObject: schema.NestedAttributeObject{
 								Validators: []validator.Object{exactlyOneOfValidator{attributeNames: providerSourceNames}},
 								Attributes: providerSourceAttributes(),

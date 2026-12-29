@@ -7,6 +7,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/sntns/nemo/pkg/manifest"
 )
 
 // ImportState accepts STACK, STACK,RECORDS or an identity. Terraform then calls
@@ -14,7 +16,7 @@ import (
 func (r *nemoStackResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	var identity stackIdentityModel
 	name, recordsLocation, _ := strings.Cut(req.ID, ",")
-	if name == "" {
+	if req.ID == "" {
 		resp.Diagnostics.Append(req.Identity.Get(ctx, &identity)...)
 	} else {
 		identity.Name = types.StringValue(name)
@@ -23,6 +25,10 @@ func (r *nemoStackResource) ImportState(ctx context.Context, req resource.Import
 		}
 	}
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if err := manifest.ValidateStackName(identity.Name.ValueString()); err != nil {
+		resp.Diagnostics.AddError(err.Error(), "The import ID is STACK, or STACK,RECORDS if the records are in a shared location.")
 		return
 	}
 

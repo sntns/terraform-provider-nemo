@@ -9,12 +9,15 @@ import (
 
 // The keys of the private state, which Terraform does not show to the user.
 const (
-	// privateTargetKey is the key of lastAppliedTargetID.
-	privateTargetKey = "target"
 	// privateLeftTargetsKey is the key of leftTargetIDs.
 	privateLeftTargetsKey = "left_targets"
+	// privateFormerTargetsKey is the key of formerTargetIDs.
+	privateFormerTargetsKey = "former_targets"
 	// privatePlanKey is the key of the plan that ModifyPlan saves for Update.
 	privatePlanKey = "plan"
+	// privateWriteOnlyKey is the key of the write-only values that this plan was made with.
+	// It has their paths, and not the values.
+	privateWriteOnlyKey = "write_only"
 )
 
 // privateStateReader is the private state of a request. The framework does not
@@ -28,14 +31,6 @@ type privateStateWriter interface {
 	SetKey(ctx context.Context, key string, value []byte) diag.Diagnostics
 }
 
-// readPrivateTargets sets the targets that the private state has. They are empty
-// for a stack that was imported and not applied yet.
-func readPrivateTargets(ctx context.Context, privateState privateStateReader, state *nemoStackResourceModel) diag.Diagnostics {
-	diags := readPrivateValue(ctx, privateState, privateTargetKey, &state.lastAppliedTargetID)
-	diags.Append(readPrivateValue(ctx, privateState, privateLeftTargetsKey, &state.leftTargetIDs)...)
-	return diags
-}
-
 func readPrivateValue(ctx context.Context, privateState privateStateReader, key string, value any) diag.Diagnostics {
 	document, diags := privateState.GetKey(ctx, key)
 	if len(document) == 0 {
@@ -44,12 +39,6 @@ func readPrivateValue(ctx context.Context, privateState privateStateReader, key 
 	if err := json.Unmarshal(document, value); err != nil {
 		diags.AddError("nemo: cannot read "+key+" in the private state", err.Error())
 	}
-	return diags
-}
-
-func writePrivateTargets(ctx context.Context, privateState privateStateWriter, state nemoStackResourceModel) diag.Diagnostics {
-	diags := writePrivateValue(ctx, privateState, privateTargetKey, state.lastAppliedTargetID)
-	diags.Append(writePrivateValue(ctx, privateState, privateLeftTargetsKey, state.leftTargetIDs)...)
 	return diags
 }
 

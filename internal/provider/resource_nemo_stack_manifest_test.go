@@ -156,6 +156,88 @@ func TestStackManifest(t *testing.T) {
 	})
 }
 
+const providerInputsConfiguration = `
+provider "nemo" {
+  installations = {
+    vendor = {
+      credentials = {
+        vendor-token = {
+          env = "TOKEN_OF_VENDOR"
+        }
+      }
+      parameters = {
+        region = "eu2"
+      }
+    }
+  }
+}
+
+resource "nemo_stack" "shop" {
+  name    = "shop"
+  remote  = "docker://registry.example.com/shop/{{ .Component }}:{{ .Version }}"
+  records = "./records"
+
+  target = {
+    orchestrator = "swarm"
+  }
+
+  credentials = {
+    vendor-token = {
+      env = "TOKEN_OF_STACK"
+    }
+  }
+
+  parameters = {
+    region = "eu1"
+  }
+
+  installations = {
+    vendor = {
+      version = "1.0.0"
+    }
+  }
+}
+`
+
+// The inputs that the provider block gives to one installation win over those of
+// the stack, also in the manifest.
+func TestStackManifestWithInputsOfOneInstallation(t *testing.T) {
+	world := newFakeWorld(t)
+	world.pushBundle(t, "vendor", "1.0.0", false, map[string]any{
+		"definitions": map[string]any{
+			"text": map[string]any{"type": "string"},
+		},
+		"parameters": map[string]any{
+			"region": map[string]any{
+				"definition":  "text",
+				"destination": map[string]any{"env": "REGION"},
+			},
+		},
+		"credentials": map[string]any{
+			"vendor-token": map[string]any{"env": "VENDOR_TOKEN"},
+		},
+	})
+	world.driver.RegisterProgram(formatInstallerImage("vendor", "1.0.0"), succeedInstaller)
+	t.Chdir(t.TempDir())
+	t.Setenv("TOKEN_OF_STACK", "stack")
+	t.Setenv("TOKEN_OF_VENDOR", "vendor")
+
+	testresource.UnitTest(t, testresource.TestCase{
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
+			{
+				Config: providerInputsConfiguration,
+				Check: func(state *terraform.State) error {
+					manifestText := state.RootModule().Resources["nemo_stack.shop"].Primary.Attributes["manifest"]
+					t.Setenv("SHOP_VENDOR_PARAMETERS_REGION", "eu2")
+					world.checkUpChangesNothing(t, manifestText)
+					return nil
+				},
+			},
+		},
+	})
+}
+
 // checkManifestIsApplied fails if the manifest has a secret, or if nemo up would
 // change something with it.
 func (w *fakeWorld) checkManifestIsApplied(t *testing.T, manifestText string) {
@@ -186,7 +268,20 @@ func (w *fakeWorld) checkManifestIsApplied(t *testing.T, manifestText string) {
 	} {
 		t.Setenv(name, value)
 	}
-	upPlan, err := w.engine.PlanUp(t.Context(), stack, upOptions)
+	w.checkUpChangesNothing(t, manifestText)
+}
+
+// checkUpChangesNothing fails if nemo up would change something with this manifest.
+func (w *fakeWorld) checkUpChangesNothing(t *testing.T, manifestText string) {
+	t.Helper()
+	if err := os.WriteFile("stack.yaml", []byte(manifestText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	importedManifest, err := manifest.Load("stack.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upPlan, err := w.engine.PlanUp(t.Context(), engine.Stack{Manifest: importedManifest}, engine.UpOptions{Policy: plan.PolicyOnChange})
 	if err != nil {
 		t.Fatal(err)
 	}

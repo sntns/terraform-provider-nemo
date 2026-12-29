@@ -54,6 +54,11 @@ type fakeWorld struct {
 	cannotDeleteRecords bool
 	// isStoreDown is true while the shared records cannot be read.
 	isStoreDown bool
+	// losesUnlock is true while the shared records remove a lock, but answer with an error.
+	losesUnlock bool
+	// refusedStatus is the status of the last operation that the shared records cannot
+	// save. It is empty if they save everything.
+	refusedStatus records.RunStatus
 	// missingDriver is the installer driver that this computer cannot open.
 	missingDriver string
 	// failures are why the installer of an installation fails, by its name.
@@ -155,7 +160,11 @@ func newFakeWorld(t *testing.T) *fakeWorld {
 	})
 	for name := range plugins.Orchestrators {
 		plugins.Orchestrators[name] = func(config plugin.Config) (orchestrator.Orchestrator, error) {
-			address := name + " " + config.Endpoint.String()
+			endpoint := config.Endpoint
+			if endpoint.Host == "" && endpoint.Context == "" && endpoint.Socket != "" {
+				endpoint.Host = "unix://" + endpoint.Socket // as nemo does
+			}
+			address := name + " " + endpoint.String()
 			openedOrchestrator, err := world.findTarget(address).Open(config)
 			if err != nil {
 				return nil, err
@@ -251,6 +260,34 @@ func (s fakeStore) Get(ctx context.Context) ([]byte, error) {
 		return nil, errors.New("503 Service Unavailable")
 	}
 	return s.Store.Get(ctx)
+}
+
+func (s fakeStore) Put(ctx context.Context, document []byte) error {
+	var stackRecords struct {
+		LastOperation struct {
+			Status records.RunStatus `json:"status"`
+		} `json:"lastOperation"`
+	}
+	if err := json.Unmarshal(document, &stackRecords); err != nil {
+		return err
+	}
+	s.world.mu.Lock()
+	refusedStatus := s.world.refusedStatus
+	s.world.mu.Unlock()
+	if refusedStatus != "" && stackRecords.LastOperation.Status == refusedStatus {
+		return errors.New("cannot save the records")
+	}
+	return s.Store.Put(ctx, document)
+}
+
+func (s fakeStore) Unlock(ctx context.Context, lockID string) error {
+	err := s.Store.Unlock(ctx, lockID)
+	s.world.mu.Lock()
+	defer s.world.mu.Unlock()
+	if s.world.losesUnlock {
+		return errors.New("connection reset by peer")
+	}
+	return err
 }
 
 func (s fakeStore) Delete(ctx context.Context) error {

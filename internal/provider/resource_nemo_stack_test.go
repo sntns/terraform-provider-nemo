@@ -17,8 +17,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/tfversion"
 
 	"github.com/sntns/nemo/pkg/driver"
+	"github.com/sntns/nemo/pkg/engine"
 	"github.com/sntns/nemo/pkg/event"
 	"github.com/sntns/nemo/pkg/orchestrator"
+	"github.com/sntns/nemo/pkg/records"
+	"github.com/sntns/nemo/pkg/records/memory"
 	"github.com/sntns/nemo/pkg/target"
 )
 
@@ -225,6 +228,70 @@ func TestStackCreateThenRecordsDown(t *testing.T) {
 	})
 }
 
+// The whole stack is installed, then the last write of the records or the release of their
+// lock fails. An error would taint the resource, and the next apply would install
+// everything again.
+func TestStackCreateThenRecordsFail(t *testing.T) {
+	testCases := map[string]func(world *fakeWorld, isFailing bool){
+		"last write": func(world *fakeWorld, isFailing bool) {
+			world.refusedStatus = ""
+			if isFailing {
+				world.refusedStatus = records.Succeeded
+			}
+		},
+		"unlock": func(world *fakeWorld, isFailing bool) {
+			world.losesUnlock = isFailing
+		},
+	}
+	for name, setFailing := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			world := newFakeWorld(t)
+			setFailing(world, true)
+			configuration := newShopStack(newRecordsAttribute(t.TempDir()))
+			testresource.UnitTest(t, testresource.TestCase{
+				ProtoV6ProviderFactories: world.newProviderFactories(),
+				Steps: []testresource.TestStep{
+					{
+						Config: configuration,
+						Check:  world.expectOperations("install database", "install api"),
+					},
+					{
+						PreConfig: func() {
+							world.mu.Lock()
+							defer world.mu.Unlock()
+							setFailing(world, false)
+						},
+						Config: configuration,
+						Check:  world.expectOperations("install database", "install api"),
+					},
+				},
+			})
+		})
+	}
+}
+
+// An installer fails, then the records cannot be saved: both errors are shown.
+func TestStackFailedCreateThenRecordsFail(t *testing.T) {
+	for _, expectedError := range []string{"api: .*no port", "cannot save the records"} {
+		t.Run(expectedError, func(t *testing.T) {
+			t.Parallel()
+			world := newFakeWorld(t)
+			world.setFailure("api", "no port")
+			world.refusedStatus = records.Failed
+			testresource.UnitTest(t, testresource.TestCase{
+				ProtoV6ProviderFactories: world.newProviderFactories(),
+				Steps: []testresource.TestStep{
+					{
+						Config:      newShopStack(newRecordsAttribute(t.TempDir())),
+						ExpectError: regexp.MustCompile(expectedError),
+					},
+				},
+			})
+		})
+	}
+}
+
 // The connection is lost while an installer runs: the stack is in the state, and
 // the next apply reads the result and replaces the stack.
 func TestStackCreateConnectionLost(t *testing.T) {
@@ -350,6 +417,21 @@ func TestStackImport(t *testing.T) {
 				ImportState:   true,
 				ImportStateId: "other," + folder,
 				ExpectError:   regexp.MustCompile("Cannot import non-existent remote object"),
+			},
+			{
+				// This was the import ID of version 0.7.
+				Config:        configuration,
+				ResourceName:  "nemo_stack.shop",
+				ImportState:   true,
+				ImportStateId: "tcp://10.1.0.10:2376/shop",
+				ExpectError:   regexp.MustCompile("invalid stack name tcp://10.1.0.10:2376/shop"),
+			},
+			{
+				Config:        configuration,
+				ResourceName:  "nemo_stack.shop",
+				ImportState:   true,
+				ImportStateId: "," + folder,
+				ExpectError:   regexp.MustCompile("the name of the stack is required"),
 			},
 			{
 				// Without the place of its records, nothing can be checked.
@@ -570,5 +652,30 @@ func removeFolderContent(t *testing.T, folder string) {
 		if err := os.RemoveAll(filePath); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Another configuration has the stack on this Docker, with its records in its own state.
+// The create is refused, and writes nothing in the shared records.
+func TestStackRefusedCreateWritesNoRecords(t *testing.T) {
+	t.Parallel()
+	world := newFakeWorld(t)
+	folder := t.TempDir()
+	otherStack := newSharedStack("shop", "")
+	otherStack.Records = memory.New(nil)
+	if _, err := world.engine.Up(t.Context(), otherStack, engine.UpOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	testresource.UnitTest(t, testresource.TestCase{
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
+			{
+				Config:      newShopStack(newRecordsAttribute(folder)),
+				ExpectError: regexp.MustCompile("the stack already exists"),
+			},
+		},
+	})
+	if stackRecords := world.readRecords(t, folder); stackRecords != nil {
+		t.Errorf("expected no records, got %v", stackRecords.ListPresentVersions())
 	}
 }

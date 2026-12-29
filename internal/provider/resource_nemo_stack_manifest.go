@@ -26,6 +26,9 @@ func (r *nemoStackResource) flattenManifest(configuration nemoStackResourceModel
 		installation := &stackManifest.Installations[index]
 		secretNames := upPlan.Pins[installation.Name].SecretNames
 		mergedInstallation := r.providerData.callerInputs.MergeIntoInstallation(stackManifest, installation.Name)
+		// The inputs that the provider block gives to one installation win over those of
+		// the stack.
+		providerInputs := r.providerData.callerInputs.Installations[installation.Name]
 
 		// Parameters that the bundle declares as secrets. Turn each text into a
 		// source, because EncodeWithoutSecrets does not read the bundles.
@@ -38,7 +41,8 @@ func (r *nemoStackResource) flattenManifest(configuration nemoStackResourceModel
 			if isInStack && stackParameter.Source == nil {
 				stackManifest.Parameters[name] = manifest.NewSourceValue("value", stackParameter.Literal)
 			}
-			if isInInstallation || isInStack {
+			_, isInProviderInputs := providerInputs.Parameters[name]
+			if isInInstallation || (isInStack && !isInProviderInputs) {
 				continue
 			}
 			providerParameter, isInProvider := mergedInstallation.Parameters[name]
@@ -48,9 +52,13 @@ func (r *nemoStackResource) flattenManifest(configuration nemoStackResourceModel
 			}
 		}
 
-		// Credentials that are only in the provider block
+		// Credentials that come from the provider block
 		for _, credential := range mergedInstallation.Credentials {
-			if !slices.Contains(secretNames.Credentials, credential.Name) || slices.Contains(stackCredentialNames, credential.Name) {
+			isInStack := slices.Contains(stackCredentialNames, credential.Name)
+			isInProviderInputs := slices.ContainsFunc(providerInputs.Credentials, func(providerCredential manifest.Credential) bool {
+				return providerCredential.Name == credential.Name
+			})
+			if !slices.Contains(secretNames.Credentials, credential.Name) || (isInStack && !isInProviderInputs) {
 				continue
 			}
 			isInInstallation := slices.ContainsFunc(installation.Credentials, func(installationCredential manifest.Credential) bool {

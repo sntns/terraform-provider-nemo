@@ -55,13 +55,38 @@ func TestValidateProviderBlock(t *testing.T) {
 		},
 		{
 			name:          "a TLS file without a source",
-			providerBlock: `{"tls": {"key": {}}}`,
-			expectedError: `AttributeName("tls").AttributeName("key"): Set exactly one of env, path, command, value: None of these attributes is set.`,
+			providerBlock: `{"tls": {"ca": {}}}`,
+			expectedError: `AttributeName("tls").AttributeName("ca"): Set exactly one of env, path, command, value: None of these attributes is set.`,
+		},
+		{
+			name:          "a client certificate without its key",
+			providerBlock: `{"tls": {"cert": {"path": "cert.pem"}}}`,
+			expectedError: `AttributeName("tls").AttributeName("cert"): Invalid Attribute Combination: Attribute "tls.key" must be specified when "tls.cert" is specified`,
+		},
+		{
+			name:          "a client key without its certificate",
+			providerBlock: `{"tls": {"key": {"path": "key.pem"}}}`,
+			expectedError: `AttributeName("tls").AttributeName("key"): Invalid Attribute Combination: Attribute "tls.cert" must be specified when "tls.key" is specified`,
 		},
 		{
 			name:          "a kubeconfig without a source",
 			providerBlock: `{"kubernetes": {"kubeconfig": {}}}`,
 			expectedError: `AttributeName("kubernetes").AttributeName("kubeconfig"): Set exactly one of env, path, command, value: None of these attributes is set.`,
+		},
+		{
+			name:          "a credential that is null",
+			providerBlock: `{"credentials": {"token": null}}`,
+			expectedError: `AttributeName("credentials"): Null Map Value: This attribute contains a null value.`,
+		},
+		{
+			name:          "an installation that is null",
+			providerBlock: `{"installations": {"api": null}}`,
+			expectedError: `AttributeName("installations"): Null Map Value: This attribute contains a null value.`,
+		},
+		{
+			name:          "a credential of an installation that is null",
+			providerBlock: `{"installations": {"api": {"credentials": {"token": null}}}}`,
+			expectedError: `AttributeName("installations").ElementKeyString("api").AttributeName("credentials"): Null Map Value: This attribute contains a null value.`,
 		},
 	}
 	for _, testCase := range testCases {
@@ -152,6 +177,46 @@ func TestValidateStack(t *testing.T) {
 			name:          "a host and a context",
 			attributes:    `"target": {"orchestrator": "swarm", "host": "ssh://prod", "context": "prod"}, "installations": {}`,
 			expectedError: `AttributeName("target").AttributeName("host"): Invalid Attribute Combination: Attribute "target.context" cannot be specified when "target.host" is specified`,
+		},
+		{
+			name:          "an installation that is null",
+			attributes:    `"installations": {"api": null}`,
+			expectedError: `AttributeName("installations"): Null Map Value: This attribute contains a null value.`,
+		},
+		{
+			name:          "a credential that is null",
+			attributes:    `"credentials": {"token": null}, "installations": {}`,
+			expectedError: `AttributeName("credentials"): Null Map Value: This attribute contains a null value.`,
+		},
+		{
+			name:          "a credential of an installation that is null",
+			attributes:    `"installations": {"api": {"version": "1.0.0", "credentials": {"token": null}}}`,
+			expectedError: `AttributeName("installations").ElementKeyString("api").AttributeName("credentials"): Null Map Value: This attribute contains a null value.`,
+		},
+		{
+			name:          "an output that is null",
+			attributes:    `"installations": {"database": {"external": {"outputs": {"url": null}}}}`,
+			expectedError: `AttributeName("installations").ElementKeyString("database").AttributeName("external").AttributeName("outputs"): Null Map Value: This attribute contains a null value.`,
+		},
+		{
+			name:          "a network that is null",
+			attributes:    `"networks": {"default": null}, "installations": {}`,
+			expectedError: `AttributeName("networks"): Null Map Value: This attribute contains a null value.`,
+		},
+		{
+			name:          "a subnet that is null",
+			attributes:    `"networks": {"default": {"ipam": {"config": [null]}}}, "installations": {}`,
+			expectedError: `AttributeName("networks").ElementKeyString("default").AttributeName("ipam").AttributeName("config"): Null List Value: This attribute contains a null value.`,
+		},
+		{
+			name:          "a volume that is null",
+			attributes:    `"volumes": {"data": null}, "installations": {}`,
+			expectedError: `AttributeName("volumes"): Null Map Value: This attribute contains a null value.`,
+		},
+		{
+			name:          "a volume type that is null",
+			attributes:    `"target": {"orchestrator": "swarm", "volumes": {"data": null}}, "installations": {}`,
+			expectedError: `AttributeName("target").AttributeName("volumes"): Null Map Value: This attribute contains a null value.`,
 		},
 	}
 	for _, testCase := range testCases {

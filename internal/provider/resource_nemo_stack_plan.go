@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/sntns/nemo/pkg/contract"
 	"github.com/sntns/nemo/pkg/engine"
 	"github.com/sntns/nemo/pkg/errdefs"
+	"github.com/sntns/nemo/pkg/manifest"
 	"github.com/sntns/nemo/pkg/plan"
 	"github.com/sntns/nemo/pkg/records"
 	"github.com/sntns/nemo/pkg/status"
@@ -33,7 +35,8 @@ func (r *nemoStackResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	var state nemoStackResourceModel
 	if !isCreate {
 		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-		resp.Diagnostics.Append(readPrivateTargets(ctx, req.Private, &state)...)
+		resp.Diagnostics.Append(readPrivateValue(ctx, req.Private, privateLeftTargetsKey, &state.leftTargetIDs)...)
+		resp.Diagnostics.Append(readPrivateValue(ctx, req.Private, privateFormerTargetsKey, &state.formerTargetIDs)...)
 	}
 	var plannedName types.String
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("name"), &plannedName)...)
@@ -56,7 +59,7 @@ func (r *nemoStackResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		if !state.RemoveVolumesOnDestroy.ValueBool() {
 			resp.Diagnostics.AddWarning(
 				state.Name.ValueString()+" moves to another target without its data",
-				"The stack is uninstalled from "+state.lastAppliedTargetID.String()+", then installed on the new target. Its volumes stay on the former one, and the new ones are empty.",
+				"The stack is uninstalled from "+state.lastAppliedTargetID().String()+", then installed on the new target. Its volumes stay on the former one, and the new ones are empty.",
 			)
 		}
 	}
@@ -65,6 +68,7 @@ func (r *nemoStackResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	}
 	if isMoved || isRenamed {
 		resp.Diagnostics.Append(r.checkReplacementIsNew(ctx, req.Config, state)...)
+		resp.Diagnostics.Append(r.checkKnownBundles(ctx, req.Config)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -89,7 +93,7 @@ func (r *nemoStackResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		if isMoved && diags.HasError() {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("target"),
-				fmt.Sprintf("%s cannot be uninstalled from its former Docker, %s", state.Name.ValueString(), state.lastAppliedTargetID),
+				fmt.Sprintf("%s cannot be uninstalled from its former Docker, %s", state.Name.ValueString(), state.lastAppliedTargetID()),
 				"Another target replaces the stack, which is first uninstalled from the former one, at the address of the last apply. "+
 					"If this address was in the provider block, put it in target and apply, then change it. "+
 					"To destroy the stack, first put the former target back.",
@@ -109,11 +113,19 @@ func (r *nemoStackResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		return
 	}
 
+	resp.Diagnostics.Append(warnConnectionWithoutTLS(r.expandTarget(configuration.Target))...)
+
 	// Find the records. For a create, do not read the shared ones: if this is a
 	// replacement, they still have the stack that the same plan destroys. Create
 	// checks them.
 	stack := newStack(r.expandConfiguration(configuration), types.StringNull(), types.StringNull(), records.TargetID{})
-	if !isCreate {
+	if isCreate {
+		sharedStack := newStack(r.expandConfiguration(configuration), configuration.Records, types.StringNull(), records.TargetID{})
+		if err := sharedStack.Manifest.Validate(); err != nil {
+			resp.Diagnostics.Append(convertError(err)...)
+			return
+		}
+	} else {
 		currentStack, _, diags := r.findRecords(ctx, configuration, state)
 		resp.Diagnostics.Append(diags...)
 		if resp.Diagnostics.HasError() {
@@ -128,7 +140,7 @@ func (r *nemoStackResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		Policy:           plan.PolicyOnChange,
 		CallerInputs:     r.providerData.callerInputs,
 		CheckStatuses:    true,
-		PreviousTargetID: state.lastAppliedTargetID,
+		PreviousTargetID: state.lastAppliedTargetID(),
 		CreateOnly:       isCreate,
 	})
 	if err != nil {
@@ -172,6 +184,7 @@ func (r *nemoStackResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		return
 	}
 	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privatePlanKey, encodedPlan)...)
+	resp.Diagnostics.Append(writePrivateValue(ctx, resp.Private, privateWriteOnlyKey, listWriteOnlyPaths(configuration))...)
 }
 
 // warnExistingStack returns a warning if the stack to create already exists. It is not an
@@ -187,13 +200,12 @@ func (r *nemoStackResource) warnExistingStack(ctx context.Context, stack engine.
 }
 
 // checkNewTargetIsFree returns an error if an update would install the stack on
-// another target than the last apply, and if the shared records already have the
-// stack of somebody else there. A create refuses it too.
+// another target than the last apply, and if the stack of somebody else is already there.
+// A create refuses it too.
 func (r *nemoStackResource) checkNewTargetIsFree(ctx context.Context, configuration, state nemoStackResourceModel, targetID records.TargetID) diag.Diagnostics {
 	var diags diag.Diagnostics
-	hasSharedRecords := configuration.Records.ValueString() != ""
-	isMove := !state.lastAppliedTargetID.IsZero() && !targetID.IsZero() && targetID != state.lastAppliedTargetID
-	if !hasSharedRecords || !isMove || slices.Contains(state.leftTargetIDs, targetID) {
+	isMove := !state.lastAppliedTargetID().IsZero() && !targetID.IsZero() && targetID != state.lastAppliedTargetID()
+	if !isMove || slices.Contains(state.leftTargetIDs, targetID) {
 		return diags
 	}
 	stack := newStack(r.expandConfiguration(configuration), configuration.Records, types.StringNull(), targetID)
@@ -202,13 +214,36 @@ func (r *nemoStackResource) checkNewTargetIsFree(ctx context.Context, configurat
 		return convertError(err)
 	}
 	existingInstallations := listInstallationsOnTarget(stackRecords, targetID)
-	if len(existingInstallations) == 0 {
+	if len(existingInstallations) > 0 {
+		diags.AddError(
+			fmt.Sprintf("%s: the stack already exists on %s, with %s", stack.Manifest.Name, targetID, strings.Join(existingInstallations, ", ")),
+			fmt.Sprintf("The last apply was on %s. If the host or the context is wrong, set it back. To manage the existing stack with this resource instead, run terraform state rm nemo_stack.NAME, then terraform import nemo_stack.NAME %s.", state.lastAppliedTargetID(), formatImportID(configuration)),
+		)
 		return diags
 	}
-	diags.AddError(
-		fmt.Sprintf("%s: the stack already exists on %s, with %s", stack.Manifest.Name, targetID, strings.Join(existingInstallations, ", ")),
-		fmt.Sprintf("The last apply was on %s. If the host or the context is wrong, set it back. To manage the existing stack with this resource instead, run terraform state rm nemo_stack.NAME, then terraform import nemo_stack.NAME %s.", state.lastAppliedTargetID, formatImportID(configuration)),
-	)
+
+	// The records do not have it. What runs there is this stack if it was there before.
+	if !slices.Contains(state.formerTargetIDs, targetID) {
+		err := r.engine.CheckStackIsNew(ctx, stack)
+		if errdefs.IsAlreadyExists(err) {
+			diags.AddError(
+				err.Error(),
+				fmt.Sprintf("It runs on %[1]s, and its records are in another place. The last apply was on %[2]s. If the host or the context is wrong, set it back. To install this stack there, first uninstall the existing one, or give another name.\n"+
+					"If an apply of this resource installed it and was interrupted, run terraform state rm nemo_stack.NAME, then terraform import nemo_stack.NAME %[3]s, and apply. Terraform then forgets what is on %[2]s.", targetID, state.lastAppliedTargetID(), formatImportID(configuration)),
+			)
+			return diags
+		}
+		if err != nil {
+			return convertError(err)
+		}
+	}
+	if state.Records.ValueString() != configuration.Records.ValueString() {
+		diags.AddAttributeError(
+			path.Root("records"),
+			stack.Manifest.Name+" cannot change its records and its target in the same apply",
+			fmt.Sprintf("Each of the two locations may have records of the stack on %s. Change records first and apply, then change the target.", targetID),
+		)
+	}
 	return diags
 }
 
@@ -241,6 +276,7 @@ func planUnknownResults(ctx context.Context, configuration tfsdk.Config, terrafo
 	var diags diag.Diagnostics
 	diags.Append(terraformPlan.SetAttribute(ctx, path.Root("records_json"), types.StringUnknown())...)
 	diags.Append(terraformPlan.SetAttribute(ctx, path.Root("installed"), types.MapUnknown(types.StringType))...)
+	diags.Append(terraformPlan.SetAttribute(ctx, path.Root("installed_on"), types.StringUnknown())...)
 	diags.Append(terraformPlan.SetAttribute(ctx, path.Root("outputs"), types.MapUnknown(outputsElementType))...)
 	diags.Append(terraformPlan.SetAttribute(ctx, path.Root("manifest"), types.StringUnknown())...)
 
@@ -260,6 +296,54 @@ func planUnknownResults(ctx context.Context, configuration tfsdk.Config, terrafo
 		"nemo cannot show what this apply will change",
 		"A value of the configuration or of the provider block is only known during the apply. nemo makes its plan then, and only runs the installations that changed.",
 	)
+	return diags
+}
+
+// checkKnownBundles returns an error for each bundle that cannot be read, among those
+// whose address does not depend on an unknown value. It is for a replacement, which
+// uninstalls the former stack first: the error of the create comes too late.
+func (r *nemoStackResource) checkKnownBundles(ctx context.Context, configuration tfsdk.Config) diag.Diagnostics {
+	var diags diag.Diagnostics
+	var remote types.String
+	diags.Append(configuration.GetAttribute(ctx, path.Root("remote"), &remote)...)
+	var installations types.Map
+	diags.Append(configuration.GetAttribute(ctx, path.Root("installations"), &installations)...)
+	stackManifest := &manifest.Manifest{Remote: remote.ValueString()}
+
+	for _, name := range slices.Sorted(maps.Keys(installations.Elements())) {
+		if installations.Elements()[name].IsUnknown() {
+			continue
+		}
+		installationPath := path.Root("installations").AtMapKey(name)
+		var version, repository, file types.String
+		var external types.Object
+		diags.Append(configuration.GetAttribute(ctx, installationPath.AtName("version"), &version)...)
+		diags.Append(configuration.GetAttribute(ctx, installationPath.AtName("repository"), &repository)...)
+		diags.Append(configuration.GetAttribute(ctx, installationPath.AtName("file"), &file)...)
+		diags.Append(configuration.GetAttribute(ctx, installationPath.AtName("external"), &external)...)
+		if diags.HasError() {
+			return diags
+		}
+
+		isAddressUnknown := version.IsUnknown() || repository.IsUnknown() || file.IsUnknown() || remote.IsUnknown()
+		if isAddressUnknown || !external.IsNull() {
+			continue
+		}
+		address, err := stackManifest.BundleAddress(manifest.Installation{
+			Name: name,
+			Bundle: manifest.BundleRef{
+				Version:    version.ValueString(),
+				Repository: repository.ValueString(),
+				File:       file.ValueString(),
+			},
+		})
+		if err == nil {
+			_, err = r.engine.InspectBundle(ctx, address)
+		}
+		if err != nil {
+			diags.AddAttributeError(installationPath, name+": "+err.Error(), "")
+		}
+	}
 	return diags
 }
 
@@ -286,11 +370,12 @@ func planInstallationResults(ctx context.Context, upPlan *plan.Plan, stackRecord
 
 // changesInstallation reports whether an apply runs an installation, or records
 // how a run ended that no nemo was waiting for. The plan has a note for the
-// second case.
+// second case. It also has a note about the stack if only the address of a bundle
+// changes in the records: the last runs are then unknown, so that Terraform applies.
 func changesInstallation(upPlan *plan.Plan, installationName string) bool {
 	_, isInPlan := upPlan.Node(plan.NodeID(plan.KindInstallation, installationName))
 	hasNote := slices.ContainsFunc(upPlan.Notes, func(note errdefs.Diagnostic) bool {
-		return note.Subject == installationName
+		return note.Subject == installationName || note.Subject == upPlan.Stack
 	})
 	return isInPlan || hasNote
 }
@@ -304,22 +389,46 @@ func planStackResults(ctx context.Context, upPlan *plan.Plan, state, configurati
 	isCreate := state.Name.IsNull()
 	hasOtherRecordsLocation := state.Records.ValueString() != configuration.Records.ValueString()
 	// The first apply after an import records the target, even if it runs nothing.
-	hasOtherTarget := upPlan.Target != "" && upPlan.Target != state.lastAppliedTargetID.String()
-	hasChange := len(upPlan.Nodes) > 0 || len(upPlan.Notes) > 0 || !installed.Equal(state.Installed)
+	hasOtherTarget := upPlan.Target != "" && upPlan.Target != state.lastAppliedTargetID().String()
+	hasChange := len(upPlan.Nodes) > 0 || hasRecoveredRun(upPlan, state) || !installed.Equal(state.Installed)
 	recordsJSON := state.RecordsJSON
 	outputs := state.Outputs
 	if isCreate || hasOtherRecordsLocation || hasOtherTarget || hasChange {
 		recordsJSON = types.StringUnknown()
 		outputs = types.MapUnknown(outputsElementType)
 	}
+	if len(upPlan.Notes) > 0 {
+		recordsJSON = types.StringUnknown()
+	}
 	if configuration.Records.ValueString() != "" {
 		recordsJSON = types.StringNull()
 	}
 
+	// Create connects again, and the address may then lead to another target.
+	installedOn := state.InstalledOn
+	if hasOtherTarget {
+		installedOn = types.StringValue(upPlan.Target)
+	}
+	if isCreate {
+		installedOn = types.StringUnknown()
+	}
+
 	diags.Append(terraformPlan.SetAttribute(ctx, path.Root("installed"), installed)...)
+	diags.Append(terraformPlan.SetAttribute(ctx, path.Root("installed_on"), installedOn)...)
 	diags.Append(terraformPlan.SetAttribute(ctx, path.Root("records_json"), recordsJSON)...)
 	diags.Append(terraformPlan.SetAttribute(ctx, path.Root("outputs"), outputs)...)
 	return diags
+}
+
+// hasRecoveredRun reports whether the plan has a note about the run of an installation.
+// The other notes are about the stack, and change no output. A stack and an installation
+// may have the same name.
+func hasRecoveredRun(upPlan *plan.Plan, state nemoStackResourceModel) bool {
+	return slices.ContainsFunc(upPlan.Notes, func(note errdefs.Diagnostic) bool {
+		_, isPlanned := upPlan.Versions[note.Subject]
+		_, isInstalled := state.Installed.Elements()[note.Subject]
+		return note.Subject != upPlan.Stack || isPlanned || isInstalled
+	})
 }
 
 // buildHiddenChangeWarnings returns warnings for the changes of an update that

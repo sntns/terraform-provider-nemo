@@ -19,10 +19,6 @@ import (
 func convertError(err error) diag.Diagnostics {
 	var diags diag.Diagnostics
 	diagnostics := errdefs.AsDiagnostics(err).AddRemedyDetails(formatRemedy)
-	if errors.Is(err, errdefs.ErrConflict) && len(diagnostics) <= 1 {
-		diags.AddError("nemo: the stack changed since the plan", err.Error())
-		return diags
-	}
 	var lockError *records.LockError
 	if errors.As(err, &lockError) && lockError.OutlivesProcess && lockError.Info.ID != "" {
 		diags.AddError(
@@ -76,10 +72,14 @@ func formatRemedy(remedy errdefs.Remedy) string {
 		return fmt.Sprintf("Set dependencies = { %s = \"INSTALLATION\" } in installations[%q]. If the dependency is provided outside the stack, declare it as an installation with external.", remedy.Dependency, remedy.Installation)
 
 	case errdefs.RemedyRestoreInstaller:
-		return fmt.Sprintf("If the bundle no longer exists anywhere, remove by hand the resources with the label %s=%s, then run terraform state rm nemo_stack.NAME to remove the whole stack from the state.", labels.Installation, remedy.Installation)
+		return fmt.Sprintf("If the bundle no longer exists anywhere, remove by hand the resources with both labels %s=%s and %s=%s, then run terraform state rm nemo_stack.NAME to remove the whole stack from the state.", labels.Stack, remedy.Stack, labels.Installation, remedy.Installation)
 
 	case errdefs.RemedyReadRunResult:
 		return fmt.Sprintf("Set target.host or target.context to the Docker of %s and apply, to read the result of the run. Then set the current one again.", remedy.Target)
+
+	case errdefs.RemedyUninstallFromTarget:
+		targetFlag := quoteForShell(strings.Replace(remedy.Target, " ", ":", 1))
+		return fmt.Sprintf("If the stack is no longer wanted there, uninstall it with the configuration that installed it. If a move of this resource that failed left it there, remove it by hand. If %s no longer exists, run nemo stack rm %s --target %s --records RECORDS --force, where RECORDS is the attribute records of the resource. If the resource has none, first set one and apply.", remedy.Target, remedy.Stack, targetFlag)
 
 	case errdefs.RemedyFindRecords:
 		return "Destroy the stack where its records are: in the state of another configuration, in a shared location, or in the folder ~/.nemo of a user."

@@ -82,6 +82,13 @@ func (r *nemoStackResource) refreshState(ctx context.Context, stack engine.Stack
 	return stackRecords, true, flattenRecords(ctx, stack, stackRecords, state)
 }
 
+func flattenTargetID(targetID records.TargetID) types.String {
+	if targetID.IsZero() {
+		return types.StringNull()
+	}
+	return types.StringValue(targetID.String())
+}
+
 func setUnknownResultsToNull(state *nemoStackResourceModel) {
 	state.RecordsJSON = types.StringNull()
 	state.Outputs = types.MapNull(outputsElementType)

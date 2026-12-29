@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 
 	"github.com/sntns/nemo/pkg/engine"
+	"github.com/sntns/nemo/pkg/errdefs"
 	"github.com/sntns/nemo/pkg/plan"
 	"github.com/sntns/nemo/pkg/target"
 )
@@ -19,7 +21,7 @@ import (
 func (r *nemoStackResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var state nemoStackResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	resp.Diagnostics.Append(readPrivateTargets(ctx, req.Private, &state)...)
+	resp.Diagnostics.Append(readPrivateValue(ctx, req.Private, privateLeftTargetsKey, &state.leftTargetIDs)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -100,12 +102,12 @@ func (r *nemoStackResource) planDestroy(ctx context.Context, state nemoStackReso
 		return engine.Stack{}, nil, diags
 	}
 
-	stack := newStack(r.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID)
+	stack := newStack(r.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID())
 	downPlan, err := r.engine.PlanDown(ctx, stack, engine.DownOptions{
 		Events:           newEventCollector(newLogContext()),
 		CallerInputs:     r.providerData.callerInputs,
 		RemoveVolumes:    removesVolumes,
-		PreviousTargetID: state.lastAppliedTargetID,
+		PreviousTargetID: state.lastAppliedTargetID(),
 	})
 	if err != nil {
 		diags.Append(convertError(err)...)
@@ -124,7 +126,8 @@ func (r *nemoStackResource) explainDeadTarget(ctx context.Context, stack engine.
 	var diags diag.Diagnostics
 	_, err := r.engine.GetTarget(ctx, stack)
 	isStopped := ctx.Err() != nil
-	if err == nil || isStopped {
+	isMistake := errors.Is(err, errdefs.ErrInvalid) // nemo has not tried to connect
+	if err == nil || isStopped || isMistake {
 		return diags
 	}
 	forgetAdvice := "run terraform state rm nemo_stack.NAME to forget the stack"
@@ -167,10 +170,12 @@ func (r *nemoStackResource) checkDestroyTarget(ctx context.Context, stack engine
 // checkUninstallsAreInState returns an error if the plan uninstalls an
 // installation that is not in the state, because Terraform did not show it to
 // the user. A run whose result was lost is in the installations of the state,
-// and not in its installed versions.
+// and not in its installed versions. The state does not have what is on a target that an
+// update left: there, it returns a warning.
 func checkUninstallsAreInState(stackPlan *plan.Plan, state nemoStackResourceModel, importID string) diag.Diagnostics {
 	var diags diag.Diagnostics
 	installedVersions := state.Installed.Elements()
+	isReturn := slices.Contains(state.leftTargetIDs, target.ParseIdentity(stackPlan.Target))
 	for _, node := range stackPlan.Nodes {
 		if node.Action != plan.ActionUninstall {
 			continue
@@ -178,6 +183,13 @@ func checkUninstallsAreInState(stackPlan *plan.Plan, state nemoStackResourceMode
 		_, isInstalled := installedVersions[node.Name]
 		_, isConfigured := state.Installations[node.Name]
 		if isInstalled || isConfigured {
+			continue
+		}
+		if isReturn {
+			diags.AddWarning(
+				fmt.Sprintf("%s %s will be uninstalled from %s", node.Name, node.Bundle.Version, stackPlan.Target),
+				"An apply that failed left it there, and it is no longer in the configuration.",
+			)
 			continue
 		}
 		diags.AddError(
@@ -193,10 +205,10 @@ func checkUninstallsAreInState(stackPlan *plan.Plan, state nemoStackResourceMode
 // warnings of Terraform.
 func convertPlanMessages(stackPlan *plan.Plan) diag.Diagnostics {
 	var diags diag.Diagnostics
-	for _, warning := range stackPlan.Warnings {
+	for _, warning := range stackPlan.Warnings.AddRemedyDetails(formatRemedy) {
 		diags.AddWarning(warning.Subject+": "+warning.Summary, warning.Detail)
 	}
-	for _, note := range stackPlan.Notes {
+	for _, note := range stackPlan.Notes.AddRemedyDetails(formatRemedy) {
 		diags.AddWarning(note.Subject+": "+note.Summary, note.Detail)
 	}
 	return diags

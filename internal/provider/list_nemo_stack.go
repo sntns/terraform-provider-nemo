@@ -39,7 +39,7 @@ func (l *nemoStackListResource) Metadata(_ context.Context, req resource.Metadat
 
 func (l *nemoStackListResource) ListResourceConfigSchema(_ context.Context, _ list.ListResourceSchemaRequest, resp *list.ListResourceSchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "The stacks that are installed and whose records are in a shared location, for `terraform query`. Each one has its installations, and is ready to import. Who can write the records chooses these bundles: check them before the first apply. A stack whose records are in a Terraform state, or on the computer of a user of the `nemo` command, is not found.",
+		MarkdownDescription: "The stacks that are installed and whose records are in a shared location, for `terraform query`. Each one has its installations, and is ready to import. Who can write the records chooses these bundles: check them before the first plan, which already runs those that can give their status. A stack whose records are in a Terraform state, or on the computer of a user of the `nemo` command, is not found.",
 		Attributes: map[string]schema.Attribute{
 			"records": schema.StringAttribute{
 				Required:            true,
@@ -77,6 +77,11 @@ func (l *nemoStackListResource) List(ctx context.Context, req list.ListRequest, 
 			if err == nil && !isInstalled {
 				continue
 			}
+			// The last command may have uninstalled the stack from one of its targets.
+			installedTargets := listInstalledTargets(stackRecords)
+			if len(installedTargets) > 0 && !isSelectedTargetInstalled(stackRecords) {
+				stackRecords.SelectTarget(installedTargets[0])
+			}
 			result := buildListResult(ctx, req, stackName, recordsLocation, stackRecords)
 			if err != nil {
 				result.Diagnostics.Append(convertError(err)...)
@@ -87,6 +92,17 @@ func (l *nemoStackListResource) List(ctx context.Context, req list.ListRequest, 
 			pushedCount++
 		}
 	}
+}
+
+// isSelectedTargetInstalled reports whether the selected target of the records has an
+// installation. Those that are on no target, such as a bucket, do not count.
+func isSelectedTargetInstalled(stackRecords *records.StackRecords) bool {
+	for installationName := range stackRecords.ListPresentVersions() {
+		if !stackRecords.Installations[installationName].TargetID().IsZero() {
+			return true
+		}
+	}
+	return false
 }
 
 // buildListResult returns a stack with its identity and, if the query asks for the

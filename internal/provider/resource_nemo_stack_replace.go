@@ -26,19 +26,25 @@ import (
 // update. A change of the provider block is an update too, which leaves the stack on the
 // former target. So is a change for a stack that has nothing on its target.
 func (r *nemoStackResource) isReplacedOnTarget(ctx context.Context, configuration tfsdk.Config, state nemoStackResourceModel) (bool, diag.Diagnostics) {
-	if state.lastAppliedTargetID.IsZero() {
+	if state.lastAppliedTargetID().IsZero() {
 		return false, nil
 	}
 	newAddress, diags := readTargetAddress(ctx, configuration)
-	if diags.HasError() || newAddress.isSameAs(getTargetAddress(state.Target)) {
+	formerAddress := getTargetAddress(state.Target)
+	comparedAddress := newAddress
+	if r.providerData.hasUnknownValues {
+		// The provider block may give the host. The socket is then not an address.
+		comparedAddress.Socket = formerAddress.Socket
+	}
+	if diags.HasError() || comparedAddress.isSameAs(formerAddress) {
 		return false, diags
 	}
-	stackRecords, _, err := r.engine.GetRecords(ctx, newStack(r.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID))
+	stackRecords, _, err := r.engine.GetRecords(ctx, newStack(r.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID()))
 	if err != nil {
 		diags.Append(convertError(err)...)
 		return false, diags
 	}
-	if len(listInstallationsOnTarget(stackRecords, state.lastAppliedTargetID)) == 0 {
+	if len(listInstallationsOnTarget(stackRecords, state.lastAppliedTargetID())) == 0 {
 		return false, diags
 	}
 
@@ -64,7 +70,7 @@ func (r *nemoStackResource) isReplacedOnTarget(ctx context.Context, configuratio
 		return false, diags
 	}
 	isReturn := slices.Contains(state.leftTargetIDs, newTargetID)
-	return newTargetID != state.lastAppliedTargetID && !isReturn, diags
+	return newTargetID != state.lastAppliedTargetID() && !isReturn, diags
 }
 
 // canConnect reports whether the plan can connect to the target of this address. If a value
@@ -127,7 +133,7 @@ func (r *nemoStackResource) checkReplacementIsNew(ctx context.Context, configura
 		}
 		isRenamed := !newName.Equal(state.Name)
 		for _, targetID := range listInstalledTargets(stackRecords) {
-			isOwnTarget := targetID == state.lastAppliedTargetID || slices.Contains(state.leftTargetIDs, targetID)
+			isOwnTarget := targetID == state.lastAppliedTargetID() || slices.Contains(state.leftTargetIDs, targetID)
 			if isOwnTarget && !isRenamed {
 				continue
 			}
@@ -182,7 +188,7 @@ func (r *nemoStackResource) checkNothingIsOnNoTarget(ctx context.Context, config
 	if diags.HasError() {
 		return diags
 	}
-	stackRecords, _, err := r.engine.GetRecords(ctx, newStack(r.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID))
+	stackRecords, _, err := r.engine.GetRecords(ctx, newStack(r.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID()))
 	if err != nil {
 		return convertError(err)
 	}
@@ -230,7 +236,7 @@ func (r *nemoStackResource) warnLeftTargets(ctx context.Context, state nemoStack
 	if len(state.leftTargetIDs) == 0 {
 		return nil
 	}
-	stackRecords, _, err := r.engine.GetRecords(ctx, newStack(r.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID))
+	stackRecords, _, err := r.engine.GetRecords(ctx, newStack(r.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID()))
 	if err != nil {
 		return convertError(err)
 	}
@@ -243,7 +249,7 @@ func (r *nemoStackResource) warnLeftTargets(ctx context.Context, state nemoStack
 		diags.AddWarning(
 			fmt.Sprintf("%s stays on %s, with %s", state.Name.ValueString(), targetID, strings.Join(installationNames, ", ")),
 			fmt.Sprintf("An apply that failed left it there. This plan does not uninstall it, and the state then forgets it. "+
-				"Remove it from there by hand. Or first give the address of this Docker in the provider block and apply: the state then has it, and forgets what is on %s instead.", state.lastAppliedTargetID),
+				"Remove it from there by hand. Or first give the address of this Docker in the provider block and apply: the state then has it, and forgets what is on %s instead.", state.lastAppliedTargetID()),
 		)
 	}
 	return diags
@@ -255,7 +261,8 @@ type targetAddress struct {
 	Host              types.String
 	Context           types.String
 	KubernetesContext types.String
-	// Socket is where the installers find this Docker. It does not tell which Docker it is.
+	// Socket is where the installers find this Docker. Without a host or a context, it is
+	// also the address of this Docker.
 	Socket types.String
 }
 
@@ -267,6 +274,7 @@ func getTargetAddress(model *stackTargetModel) targetAddress {
 		Orchestrator: model.Orchestrator,
 		Host:         model.Host,
 		Context:      model.Context,
+		Socket:       model.Socket,
 	}
 	if model.Kubernetes != nil {
 		address.KubernetesContext = model.Kubernetes.Context
@@ -298,6 +306,10 @@ func readTargetAddress(ctx context.Context, configuration tfsdk.Config) (targetA
 }
 
 func (a targetAddress) isSameAs(other targetAddress) bool {
+	isSocketAddress := a.Host.IsNull() && a.Context.IsNull()
+	if isSocketAddress && !a.Socket.Equal(other.Socket) {
+		return false
+	}
 	return a.Orchestrator.Equal(other.Orchestrator) &&
 		a.Host.Equal(other.Host) &&
 		a.Context.Equal(other.Context) &&
@@ -305,6 +317,10 @@ func (a targetAddress) isSameAs(other targetAddress) bool {
 }
 
 func (a targetAddress) isUnknown() bool {
+	isSocketAddress := a.Host.IsNull() && a.Context.IsNull()
+	if isSocketAddress && a.Socket.IsUnknown() {
+		return true
+	}
 	return a.Orchestrator.IsUnknown() || a.Host.IsUnknown() || a.Context.IsUnknown() || a.KubernetesContext.IsUnknown()
 }
 

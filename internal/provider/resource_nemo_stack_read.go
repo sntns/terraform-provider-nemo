@@ -12,7 +12,7 @@ import (
 func (r *nemoStackResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state nemoStackResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	resp.Diagnostics.Append(readPrivateTargets(ctx, req.Private, &state)...)
+	resp.Diagnostics.Append(readPrivateValue(ctx, req.Private, privateLeftTargetsKey, &state.leftTargetIDs)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -23,7 +23,7 @@ func (r *nemoStackResource) Read(ctx context.Context, req resource.ReadRequest, 
 		return
 	}
 
-	stack := newStack(r.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID)
+	stack := newStack(r.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID())
 	stackRecords, recordsInfo, err := r.engine.GetRecords(ctx, stack)
 	if err != nil {
 		resp.Diagnostics.Append(convertError(err)...)

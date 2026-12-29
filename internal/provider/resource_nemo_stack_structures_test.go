@@ -574,3 +574,58 @@ target:
 		t.Errorf("expected\n%s\ngot\n%s", expected, got)
 	}
 }
+
+// Without an address, the Docker is the one of DOCKER_HOST.
+func TestExpandTargetOfDockerHost(t *testing.T) {
+	const tlsBlock = `{"tls": {"ca": {"path": "ca.pem"}}}`
+	const target = `{"name": "shop", "target": {"orchestrator": "swarm"}}`
+	for _, test := range []struct {
+		name       string
+		dockerHost string
+		hasTLS     bool
+	}{
+		{name: "tcp", dockerHost: "tcp://10.1.0.10:2376", hasTLS: true},
+		{name: "ssh", dockerHost: "ssh://vm1"},
+		{name: "not set"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("DOCKER_HOST", test.dockerHost)
+			stackResource := &nemoStackResource{
+				engine:       newTestEngine(t),
+				providerData: configureProvider(t, tlsBlock),
+			}
+			stackTarget := stackResource.expandTarget(decodeStackModel(t, target).Target)
+			if hasTLS := stackTarget.TLS != nil; hasTLS != test.hasTLS {
+				t.Errorf("expected TLS: %t, got %t", test.hasTLS, hasTLS)
+			}
+		})
+	}
+}
+
+func TestWarnConnectionWithoutTLS(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		providerBlock string
+		target        string
+		isWarned      bool
+	}{
+		{name: "host of the stack", providerBlock: `{}`, target: `{"orchestrator": "swarm", "host": "tcp://vm1:2376"}`, isWarned: true},
+		{name: "host of the provider block", providerBlock: `{"host": "tcp://vm1:2376"}`, target: `{"orchestrator": "swarm"}`, isWarned: true},
+		{name: "with TLS", providerBlock: `{"tls": {"ca": {"path": "ca.pem"}}}`, target: `{"orchestrator": "swarm", "host": "tcp://vm1:2376"}`},
+		{name: "ssh", providerBlock: `{}`, target: `{"orchestrator": "swarm", "host": "ssh://vm1"}`},
+		{name: "a tunnel on this computer", providerBlock: `{}`, target: `{"orchestrator": "swarm", "host": "tcp://127.0.0.1:2375"}`},
+		{name: "localhost", providerBlock: `{}`, target: `{"orchestrator": "swarm", "host": "tcp://localhost:2375"}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stackResource := &nemoStackResource{
+				engine:       newTestEngine(t),
+				providerData: configureProvider(t, test.providerBlock),
+			}
+			model := decodeStackModel(t, `{"name": "shop", "target": `+test.target+`}`)
+			diags := warnConnectionWithoutTLS(stackResource.expandTarget(model.Target))
+			if isWarned := diags.WarningsCount() == 1; isWarned != test.isWarned || diags.HasError() {
+				t.Errorf("expected a warning: %t, got %v", test.isWarned, diags)
+			}
+		})
+	}
+}

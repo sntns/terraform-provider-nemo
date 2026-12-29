@@ -22,28 +22,35 @@ import (
 // Update applies the plan that ModifyPlan saved in the private state. If the
 // configuration gives another place for the records, it then moves them there.
 func (r *nemoStackResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	// Only the configuration has the write-only values.
-	var configuration nemoStackResourceModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &configuration)...)
+	configuration, diags := readPlannedConfiguration(ctx, req.Plan, req.Config)
+	resp.Diagnostics.Append(diags...)
 	var plannedState nemoStackResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plannedState)...)
 	var state nemoStackResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	resp.Diagnostics.Append(readPrivateTargets(ctx, req.Private, &state)...)
+	resp.Diagnostics.Append(readPrivateValue(ctx, req.Private, privateLeftTargetsKey, &state.leftTargetIDs)...)
+	resp.Diagnostics.Append(readPrivateValue(ctx, req.Private, privateFormerTargetsKey, &state.formerTargetIDs)...)
 	encodedPlan, diags := req.Private.GetKey(ctx, privatePlanKey)
 	resp.Diagnostics.Append(diags...)
 	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privatePlanKey, nil)...)
+	var plannedPaths []string
+	resp.Diagnostics.Append(readPrivateValue(ctx, req.Private, privateWriteOnlyKey, &plannedPaths)...)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateWriteOnlyKey, nil)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	// The outputs are known if there is nothing to run and nothing to record. Only
+	// Every result is known if there is nothing to run and nothing to record. Only
 	// an attribute such as remove_volumes_on_destroy has changed.
-	if !plannedState.Outputs.IsUnknown() {
+	if req.Plan.Raw.IsFullyKnown() {
 		resp.Diagnostics.Append(saveState(ctx, &plannedState, &resp.State, resp.Identity)...)
 		return
 	}
 
+	resp.Diagnostics.Append(checkPlanHasWriteOnlyValues(configuration, plannedPaths)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	var reviewedPlan plan.Plan
 	if err := json.Unmarshal(encodedPlan, &reviewedPlan); err != nil {
 		resp.Diagnostics.AddError("nemo: cannot read the plan in the private state", err.Error())
@@ -85,8 +92,9 @@ func (r *nemoStackResource) Update(ctx context.Context, req resource.UpdateReque
 		return
 	}
 	stack.TargetID = r.findInstalledTarget(ctx, stack, target.ParseIdentity(result.Plan.Target), err == nil)
-	plannedState.lastAppliedTargetID = stack.TargetID
+	plannedState.InstalledOn = flattenTargetID(stack.TargetID)
 	plannedState.leftTargetIDs = findLeftTargets(state, stack.TargetID, err == nil)
+	plannedState.formerTargetIDs = findFormerTargets(state, stack.TargetID, err == nil)
 
 	// Move the records. If the apply or the move failed, they stay where they are
 	// and the next apply moves them.
@@ -94,7 +102,7 @@ func (r *nemoStackResource) Update(ctx context.Context, req resource.UpdateReque
 		areRecordsMoved := false
 		if err == nil {
 			movedStack.TargetID = stack.TargetID
-			isMoved, diags := r.moveRecords(applyContext, stack, *movedStack)
+			isMoved, diags := r.moveRecords(applyContext, stack, *movedStack, plannedState.leftTargetIDs)
 			resp.Diagnostics.Append(diags...)
 			areRecordsMoved = isMoved
 		}
@@ -108,7 +116,8 @@ func (r *nemoStackResource) Update(ctx context.Context, req resource.UpdateReque
 	// Save what was done in the state, even after a ^C
 	_, _, diags = r.refreshState(context.WithoutCancel(ctx), stack, &plannedState)
 	resp.Diagnostics.Append(diags...)
-	resp.Diagnostics.Append(writePrivateTargets(ctx, resp.Private, plannedState)...)
+	resp.Diagnostics.Append(writePrivateValue(ctx, resp.Private, privateLeftTargetsKey, plannedState.leftTargetIDs)...)
+	resp.Diagnostics.Append(writePrivateValue(ctx, resp.Private, privateFormerTargetsKey, plannedState.formerTargetIDs)...)
 	resp.Diagnostics.Append(saveState(ctx, &plannedState, &resp.State, resp.Identity)...)
 }
 
@@ -140,18 +149,48 @@ func findLeftTargets(state nemoStackResourceModel, targetID records.TargetID, is
 			leftTargetIDs = append(leftTargetIDs, leftTargetID)
 		}
 	}
-	isMoved := !state.lastAppliedTargetID.IsZero() && state.lastAppliedTargetID != targetID
+	isMoved := !state.lastAppliedTargetID().IsZero() && state.lastAppliedTargetID() != targetID
 	if isMoved && !isSuccessful {
-		leftTargetIDs = append(leftTargetIDs, state.lastAppliedTargetID)
+		leftTargetIDs = append(leftTargetIDs, state.lastAppliedTargetID())
 	}
 	return leftTargetIDs
 }
 
-// moveRecords moves the records of the stack to another place. If they are
+// findFormerTargets returns the targets where an update that worked left the stack, after
+// an apply that put it on targetID.
+func findFormerTargets(state nemoStackResourceModel, targetID records.TargetID, isSuccessful bool) []records.TargetID {
+	formerTargetIDs := []records.TargetID{}
+	for _, formerTargetID := range state.formerTargetIDs {
+		if formerTargetID != targetID {
+			formerTargetIDs = append(formerTargetIDs, formerTargetID)
+		}
+	}
+	isMoved := !state.lastAppliedTargetID().IsZero() && state.lastAppliedTargetID() != targetID
+	if isMoved && isSuccessful {
+		formerTargetIDs = append(formerTargetIDs, state.lastAppliedTargetID())
+	}
+	return formerTargetIDs
+}
+
+// moveRecords moves the records of the stack to another place, with those of the targets
+// that it left. These go first: if they fail, the next apply moves all of them. If they are
 // copied, but cannot be removed from the first place, the stack uses the new
 // ones, and there is a warning.
-func (r *nemoStackResource) moveRecords(ctx context.Context, stack, movedStack engine.Stack) (isMoved bool, diags diag.Diagnostics) {
+func (r *nemoStackResource) moveRecords(ctx context.Context, stack, movedStack engine.Stack, leftTargetIDs []records.TargetID) (isMoved bool, diags diag.Diagnostics) {
 	collector := newEventCollector(newLogContext())
+	for _, leftTargetID := range leftTargetIDs {
+		leftStack := stack
+		leftStack.TargetID = leftTargetID
+		movedLeftStack := movedStack
+		movedLeftStack.TargetID = leftTargetID
+		err := r.engine.CopyRecords(ctx, leftStack, movedLeftStack, engine.CopyRecordsOptions{
+			Events:       collector,
+			RemoveSource: true,
+		})
+		if err != nil {
+			return false, collector.buildDiagnostics(nil, err)
+		}
+	}
 	err := r.engine.CopyRecords(ctx, stack, movedStack, engine.CopyRecordsOptions{
 		Events:       collector,
 		RemoveSource: true,
@@ -174,12 +213,12 @@ func (r *nemoStackResource) moveRecords(ctx context.Context, stack, movedStack e
 // are now. If the configuration gives another place for them, movedStack is the
 // stack with its records in that place. Otherwise, it is nil.
 func (r *nemoStackResource) findRecords(ctx context.Context, configuration, state nemoStackResourceModel) (stack engine.Stack, movedStack *engine.Stack, diags diag.Diagnostics) {
-	configuredStack := newStack(r.expandConfiguration(configuration), configuration.Records, state.RecordsJSON, state.lastAppliedTargetID)
+	configuredStack := newStack(r.expandConfiguration(configuration), configuration.Records, state.RecordsJSON, state.lastAppliedTargetID())
 	if state.Records.ValueString() == configuration.Records.ValueString() {
 		return configuredStack, nil, nil
 	}
 
-	currentStack := newStack(r.expandConfiguration(configuration), state.Records, state.RecordsJSON, state.lastAppliedTargetID)
+	currentStack := newStack(r.expandConfiguration(configuration), state.Records, state.RecordsJSON, state.lastAppliedTargetID())
 	hasRecordsToCopy, err := r.engine.HasRecordsToCopy(ctx, currentStack, configuredStack)
 	if errdefs.IsAlreadyExists(err) {
 		diags.AddAttributeError(

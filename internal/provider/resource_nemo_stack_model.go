@@ -3,9 +3,16 @@ package provider
 import (
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/sntns/nemo/pkg/records"
 )
 
 type nemoStackResourceModel struct {
+	// lastAppliedTargetID is the target of the create, or of the last update that
+	// succeeded. It is saved in the private state. The records are not enough to
+	// know it, because they may have the stack on several targets.
+	lastAppliedTargetID records.TargetID
+
 	Name                   types.String                 `tfsdk:"name"`
 	Remote                 types.String                 `tfsdk:"remote"`
 	Target                 *stackTargetModel            `tfsdk:"target"`

@@ -57,28 +57,112 @@ The provider's `host` or `context`, with its `tls`, is the Docker of every stack
 
 ### Optional
 
-- `context` (String) A docker context to reach the Docker of the stacks with, instead of `host`.
-- `host` (String) The address of the Docker of the stacks: `tcp://`, `ssh://user@host` or `unix://`. With neither `host` nor `context`, the environment's: `DOCKER_HOST`, the current docker context, or the local socket.
-- `tls` (Attributes) The TLS of a `tcp://` host, in PEM, for the stacks that give no `target.tls`. Each part is read from a source, as a credential is. (see [below for nested schema](#nestedatt--tls))
+- `context` (String) The name of a docker context, on the machine where Terraform runs. It is used instead of `host`.
+- `credentials` (Attributes Map) Credentials, by name, for every installation of every stack whose bundle declares them. Those of a stack and of its installations replace them. They are the only ones that a destroy can use, with those of `installations` in this block. (see [below for nested schema](#nestedatt--credentials))
+- `host` (String) The address of the Docker of the stacks whose `target` has neither `host` nor `context`: `tcp://`, `ssh://` or `unix://`. Default: the Docker that the `docker` command uses where Terraform runs.
+- `installations` (Attributes Map) Inputs for the installations that have this name, in every stack. They are only needed if two bundles take different values under the same name. (see [below for nested schema](#nestedatt--installations))
+- `installer` (Attributes) How the installers of the bundles run. (see [below for nested schema](#nestedatt--installer))
+- `kubernetes` (Attributes) The cluster of the stacks whose `target.orchestrator` is `kubernetes`. (see [below for nested schema](#nestedatt--kubernetes))
+- `parameters` (Map of String, Sensitive) Parameters, by name, for every installation of every stack whose bundle declares them. nemo treats them all as secrets. Those of a stack and of its installations replace them.
+- `tls` (Attributes) The TLS files of the `tcp://` hosts, in PEM: `host`, and the `target.host` of a stack. They are not used with a docker context, which has its own. nemo also gives them to the installers that deploy on the target. (see [below for nested schema](#nestedatt--tls))
+
+<a id="nestedatt--credentials"></a>
+### Nested Schema for `credentials`
+
+Optional:
+
+- `command` (String) A command that prints the value.
+- `env` (String) The name of an environment variable that has the value, where Terraform runs.
+- `path` (String) The path of a file that has the value.
+- `value` (String, Sensitive) The value itself, which can be ephemeral.
+
+
+<a id="nestedatt--installations"></a>
+### Nested Schema for `installations`
+
+Optional:
+
+- `credentials` (Attributes Map) Credentials of the installation, by name. They replace those that the stack gives to all its installations, and those that the stack gives to this installation replace them. (see [below for nested schema](#nestedatt--installations--credentials))
+- `parameters` (Map of String, Sensitive) Parameters of the installation, by name. nemo treats them all as secrets. They replace those that the stack gives to all its installations, and those that the stack gives to this installation replace them.
+
+<a id="nestedatt--installations--credentials"></a>
+### Nested Schema for `installations.credentials`
+
+Optional:
+
+- `command` (String) A command that prints the value.
+- `env` (String) The name of an environment variable that has the value, where Terraform runs.
+- `path` (String) The path of a file that has the value.
+- `value` (String, Sensitive) The value itself, which can be ephemeral.
+
+
+
+<a id="nestedatt--installer"></a>
+### Nested Schema for `installer`
+
+Optional:
+
+- `kubernetes` (Attributes) The cluster where the installers run as Jobs, for the stacks whose `installer.driver` is `kubernetes`. It is set apart from `kubernetes`, even if it is the same cluster. (see [below for nested schema](#nestedatt--installer--kubernetes))
+
+<a id="nestedatt--installer--kubernetes"></a>
+### Nested Schema for `installer.kubernetes`
+
+Optional:
+
+- `context` (String) A context of the kubeconfig, for the stacks that do not set theirs. Default: the current context of the kubeconfig.
+- `kubeconfig` (Attributes) The kubeconfig, read from one source. Default: the one that `kubectl` uses where Terraform runs. (see [below for nested schema](#nestedatt--installer--kubernetes--kubeconfig))
+
+<a id="nestedatt--installer--kubernetes--kubeconfig"></a>
+### Nested Schema for `installer.kubernetes.kubeconfig`
+
+Optional:
+
+- `command` (String) A command that prints the value.
+- `env` (String) The name of an environment variable that has the value, where Terraform runs.
+- `path` (String) The path of a file that has the value.
+- `value` (String, Sensitive) The value itself, which can be ephemeral.
+
+
+
+
+<a id="nestedatt--kubernetes"></a>
+### Nested Schema for `kubernetes`
+
+Optional:
+
+- `context` (String) A context of the kubeconfig, for the stacks that do not set theirs. Default: the current context of the kubeconfig.
+- `kubeconfig` (Attributes) The kubeconfig, read from one source. Default: the one that `kubectl` uses where Terraform runs. (see [below for nested schema](#nestedatt--kubernetes--kubeconfig))
+
+<a id="nestedatt--kubernetes--kubeconfig"></a>
+### Nested Schema for `kubernetes.kubeconfig`
+
+Optional:
+
+- `command` (String) A command that prints the value.
+- `env` (String) The name of an environment variable that has the value, where Terraform runs.
+- `path` (String) The path of a file that has the value.
+- `value` (String, Sensitive) The value itself, which can be ephemeral.
+
+
 
 <a id="nestedatt--tls"></a>
 ### Nested Schema for `tls`
 
 Optional:
 
-- `ca` (Attributes) The CA of the daemon's certificate. Default: the system's. (see [below for nested schema](#nestedatt--tls--ca))
-- `cert` (Attributes) The client's certificate, with its key. (see [below for nested schema](#nestedatt--tls--cert))
-- `key` (Attributes) The client's key, with its certificate. (see [below for nested schema](#nestedatt--tls--key))
+- `ca` (Attributes) The CA that signed the certificate of the host. Default: the CAs of the system. (see [below for nested schema](#nestedatt--tls--ca))
+- `cert` (Attributes) The certificate of the client. (see [below for nested schema](#nestedatt--tls--cert))
+- `key` (Attributes) The key of the client. (see [below for nested schema](#nestedatt--tls--key))
 
 <a id="nestedatt--tls--ca"></a>
 ### Nested Schema for `tls.ca`
 
 Optional:
 
-- `command` (String) A command, whose output is the value.
-- `env` (String) An environment variable.
-- `path` (String) A file.
-- `value` (String, Sensitive) The value itself.
+- `command` (String) A command that prints the value.
+- `env` (String) The name of an environment variable that has the value, where Terraform runs.
+- `path` (String) The path of a file that has the value.
+- `value` (String, Sensitive) The value itself, which can be ephemeral.
 
 
 <a id="nestedatt--tls--cert"></a>
@@ -86,10 +170,10 @@ Optional:
 
 Optional:
 
-- `command` (String) A command, whose output is the value.
-- `env` (String) An environment variable.
-- `path` (String) A file.
-- `value` (String, Sensitive) The value itself.
+- `command` (String) A command that prints the value.
+- `env` (String) The name of an environment variable that has the value, where Terraform runs.
+- `path` (String) The path of a file that has the value.
+- `value` (String, Sensitive) The value itself, which can be ephemeral.
 
 
 <a id="nestedatt--tls--key"></a>
@@ -97,10 +181,10 @@ Optional:
 
 Optional:
 
-- `command` (String) A command, whose output is the value.
-- `env` (String) An environment variable.
-- `path` (String) A file.
-- `value` (String, Sensitive) The value itself.
+- `command` (String) A command that prints the value.
+- `env` (String) The name of an environment variable that has the value, where Terraform runs.
+- `path` (String) The path of a file that has the value.
+- `value` (String, Sensitive) The value itself, which can be ephemeral.
 
 ## Guides
 

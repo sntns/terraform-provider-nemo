@@ -2,18 +2,12 @@
 page_title: "nemo_stack Resource - nemo"
 subcategory: ""
 description: |-
-  A stack: bundles deployed together on one target, as nemo deploys a manifest with nemo up. Each apply brings the stack to its configuration: it installs the bundles it lists, upgrades those installed, and uninstalls those it no longer lists. Reading it reads the records of its installations on the target, so that an installation nemo changed with --force shows in the next plan. The networks, volumes, configs and secrets the installations declare are in objects, whether one installation uses each or several share it, and a plan shows those the apply adds or removes. Destroying it uninstalls every installation. A stack its target has already is imported, not created. Planning loads the bundles it installs or upgrades, from their registry, layout or bundle.json: one that is not there, or is another installation's, fails the plan rather than the apply.
-  The records of its installations are kept on its target (records: target in nemo's manifest): nemo reads them from any machine that imported manifest, and refuses to write the stack without --force.
-  nemo bounds each action on an installation, by its nemo-timeout parameter: 5m unless the stack's parameters give another. timeouts bounds the whole operation on top of it; without it, Terraform waits as long as nemo does.
+  A stack: CNAB bundles that are installed together on one target, in the order of their dependencies. Each apply installs the new installations, upgrades those that changed, and uninstalls those that were removed from the configuration.
 ---
 
 # nemo_stack (Resource)
 
-A stack: bundles deployed together on one target, as nemo deploys a manifest with `nemo up`. Each apply brings the stack to its configuration: it installs the bundles it lists, upgrades those installed, and uninstalls those it no longer lists. Reading it reads the records of its installations on the target, so that an installation nemo changed with `--force` shows in the next plan. The networks, volumes, configs and secrets the installations declare are in `objects`, whether one installation uses each or several share it, and a plan shows those the apply adds or removes. Destroying it uninstalls every installation. A stack its target has already is imported, not created. Planning loads the bundles it installs or upgrades, from their registry, layout or `bundle.json`: one that is not there, or is another installation's, fails the plan rather than the apply.
-
-The records of its installations are kept on its target (`records: target` in nemo's manifest): nemo reads them from any machine that imported `manifest`, and refuses to write the stack without `--force`.
-
-nemo bounds each action on an installation, by its `nemo-timeout` parameter: `5m` unless the stack's `parameters` give another. `timeouts` bounds the whole operation on top of it; without it, Terraform waits as long as nemo does.
+A stack: CNAB bundles that are installed together on one target, in the order of their dependencies. Each apply installs the new installations, upgrades those that changed, and uninstalls those that were removed from the configuration.
 
 ## Example Usage
 
@@ -110,54 +104,65 @@ output "manifest" {
 
 ### Required
 
-- `installations` (Attributes List) The installations of the stack, one per bundle, installed in the order of their dependencies. (see [below for nested schema](#nestedatt--installations))
-- `name` (String) The stack's name: Swarm names its services `<name>_<service>`, in 63 characters. Changing it replaces the stack.
-- `target` (Attributes) Where the stack is deployed: one Docker, and the orchestrator that deploys there. (see [below for nested schema](#nestedatt--target))
+- `installations` (Attributes Map) The installations of the stack, by name. (see [below for nested schema](#nestedatt--installations))
+- `name` (String) The name of the stack on its target. If it changes, the stack is replaced: it is destroyed, then created again. Do not use `create_before_destroy`: the create fails if the stack is still there.
 
 ### Optional
 
-- `credentials` (Attributes Map) Credentials, by name, for every installation whose bundle declares them. An installation's own come over them. Each is read where Terraform runs, from one source. (see [below for nested schema](#nestedatt--credentials))
-- `installer` (Attributes) Where gill, the installer, runs: on the target, the default, or as a Job in a Kubernetes cluster that reaches the target over `tcp://`. (see [below for nested schema](#nestedatt--installer))
-- `parameters` (Map of String) Parameters, by name, for every installation whose bundle declares them. An installation's own come over them.
-- `purge_on_destroy` (Boolean) Destroying the stack, or an installation it no longer lists, also removes their volumes, **data included**. Default: `false`, the volumes are kept for the next install.
-- `remote` (String) Where the bundles of the installations that give a version alone are: a template of `{{ .Component }}`, the installation's name, and `{{ .Version }}`, its version, such as `docker://ghcr.io/sntns/{{ .Component }}:{{ .Version }}`.
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
+- `credentials` (Attributes Map) Credentials, by name, for every installation whose bundle declares them. Those of an installation replace them. A destroy only uses those of the provider block. (see [below for nested schema](#nestedatt--credentials))
+- `installer` (Attributes) How the installers of the bundles run. Default: on the Docker of the target. (see [below for nested schema](#nestedatt--installer))
+- `networks` (Attributes Map) Changes to the networks of the bundles, by their key in the bundles. `default` is the network of the services that name none. What is set here is merged over what the bundle declares. If a network changes, it is created again, and the services of the stack on it stop during this time. (see [below for nested schema](#nestedatt--networks))
+- `parameters` (Map of String) Parameters, by name, for every installation whose bundle declares them. Those of an installation replace them. The state has their values, and errors and logs can show them, even those of a sensitive variable: put a secret in `parameters_wo`.
+- `parameters_wo` (Map of String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Secret parameters, by name, for every installation whose bundle declares them. Those of an installation replace them. Terraform stores it neither in a plan nor in a state. It needs Terraform 1.11 or OpenTofu 1.11.
+- `parameters_wo_version` (String) A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value.
+- `records` (String) Where the records of the stack are, which say what is installed: a folder, such as `./records`, or `s3://BUCKET/PREFIX`. The `nemo` command and other configurations can read them there. A destroy runs the installers that the records name, and gives them the secrets of the provider block: protect this location like a Terraform state. Default: the Terraform state, in `records_json`.
+- `remote` (String) Where the bundles are, for the installations that only have a `version`. It is a template, where `{{ .Component }}` is the name of the installation and `{{ .Version }}` its version, such as `docker://ghcr.io/shop/{{ .Component }}:{{ .Version }}`.
+- `remove_volumes_on_destroy` (Boolean) If true, a destroy also removes the volumes of the stack, with their data. A destroy reads it in the state: apply it before the destroy. Default: false, and the next install uses the volumes again.
+- `target` (Attributes) Where the stack runs. If it changes to another Docker or cluster, the stack is replaced: it is uninstalled from the former one, then installed on the new one, without the data of its volumes. Another address of the same one is an update. A change of the provider block replaces nothing: the stack stays on the former one too. A stack whose bundles deploy nothing there, such as DNS records, needs no target: its installers run on the Docker of the provider block. (see [below for nested schema](#nestedatt--target))
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
+- `volumes` (Attributes Map) Changes to the volumes of the bundles, by their key in the bundles. What is set here is merged over what the bundle declares. A volume that exists keeps its settings, because its data would be lost: such a change is an error. To say how the target creates all the volumes of a type, use `target.volumes`. (see [below for nested schema](#nestedatt--volumes))
 
 ### Read-Only
 
-- `content_hash` (String, Sensitive) The SHA-256 of the installations' bundle files, in their order, and of the values of the credentials given by `path`, `env` or `command`, computed at plan time: a bundle rebuilt at the same path, or a value changed behind the same source, changes it, and the next apply deploys it.
-- `id` (String) The stack's name.
-- `manifest` (String, Sensitive) The stack's manifest, in YAML, for `nemo stack import`: nemo then reads the stack, its status and its logs, from where it reaches the target. Its paths are absolute, from where Terraform runs, and its values, `value` or `value_wo`, are redacted, as nemo's records keep them: an action of nemo that needs one asks for it.
-- `objects` (Attributes List) The networks, volumes, configs and secrets the installations declare on the target, by kind then name, each with the installations that use it: one, or several that share it, alike. Read from nemo's records, as of each installation's last install or upgrade. A plan works them out as `nemo up` plans before it acts, so that it shows those the apply adds or removes, and only those. They are known after apply only when the configuration itself is, or when a credential's value or a `bundle.json` changed since the last apply, as `content_hash` is: the apply reads them anew. (see [below for nested schema](#nestedatt--objects))
+- `installed` (Map of String) The version of each installation of the records. An installation that was removed from the configuration is also there, until the next apply uninstalls it.
+- `manifest` (String, Sensitive) The manifest of the stack, in YAML, for `nemo stack import`. The `nemo` command can then show the services of the stack, their logs and, if `records` is set, what is installed. It has no secret: where the configuration gives a value itself, the manifest names an environment variable to set, such as `SHOP_CREDENTIALS_VENDOR_TOKEN`. Its relative paths stay relative: import it from the folder where Terraform runs.
+- `outputs` (Map of Map of String, Sensitive) The outputs of each installed bundle, by installation, such as `nemo_stack.shop.outputs["database"]["url"]`.
+- `records_json` (String, Sensitive) The records of the stack, in JSON, with the outputs in clear. It is null if `records` is set. To know what is installed, read `installed` and `last_run`.
 
 <a id="nestedatt--installations"></a>
 ### Nested Schema for `installations`
 
-Required:
-
-- `name` (String) The installation's name, its bundle's.
-
 Optional:
 
-- `credentials` (Attributes Map) This installation's credentials, over the stack's. Each is read where Terraform runs, from one source. (see [below for nested schema](#nestedatt--installations--credentials))
-- `external` (Attributes) Makes the installation one provided outside the stack, such as a managed database instead of the bundle the others require: nemo deploys nothing for it, and gives the bundles that require it the outputs given here. It then has no `version`, `repository`, `file`, `parameters`, `credentials` or `override`. One the stack installed before is uninstalled at the next apply. (see [below for nested schema](#nestedatt--installations--external))
-- `file` (String) A `bundle.json`, instead of `remote` or `repository`: its content is followed by `content_hash`.
-- `override` (String) A compose document, as YAML, that nemo merges over the bundle's compose files: what this stack changes of the bundle, such as `file("proxy.override.yaml")`. It can't change an image nor add a service. A secret or a config it adds reads its content from a credential of the stack, named after its variable in lowercase with dashes.
-- `parameters` (Map of String) This installation's parameters, over the stack's.
-- `repository` (String) The bundle's repository in a registry, instead of `remote`: `ghcr.io/sntns/whoami`.
-- `version` (String) The bundle's version: with `remote`, or with `repository`. Reading the stack sets the version deployed.
+- `credentials` (Attributes Map) Credentials of this installation, by name. They replace those of the stack. (see [below for nested schema](#nestedatt--installations--credentials))
+- `dependencies` (Map of String) The installation that provides each dependency of the bundle, by the name of the dependency in the bundle. It is only needed if several installations can provide it, or if none has the name of the required bundle.
+- `external` (Attributes) Declares that this installation is provided outside of the stack, such as a managed database. Nothing is deployed for it, and the bundles that require it use the outputs that are given here. If the stack had installed it, it is uninstalled. (see [below for nested schema](#nestedatt--installations--external))
+- `file` (String) The path of a `bundle.json`, or `oci:` and the path of an OCI layout, on the machine where Terraform runs. It is used instead of `version`.
+- `override` (String) A compose document, in YAML, that is merged into the compose files of the bundle, such as `file("proxy.override.yaml")`. The bundle must be built by nemo. The document cannot add a service or change an image. If its secrets or its configs read a variable that the bundle does not have, such as `TLS_KEY`, give the value as a credential: `tls-key`.
+- `parameters` (Map of String) Parameters of this installation, by name. They replace those of the stack. The state has their values, and errors and logs can show them, even those of a sensitive variable: put a secret in `parameters_wo`.
+- `parameters_wo` (Map of String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Secret parameters of this installation, by name. They replace those of the stack. Terraform stores it neither in a plan nor in a state. It needs Terraform 1.11 or OpenTofu 1.11.
+- `parameters_wo_version` (String) A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value.
+- `repository` (String) The repository of the bundle, such as `ghcr.io/shop/api`. It is used instead of `remote`.
+- `version` (String) The version of the bundle, in `remote` or in `repository`.
+
+Read-Only:
+
+- `digest` (String) The digest of the bundle.
+- `last_run` (String) How the last run of the installation ended, such as `upgrade succeeded`. A plan that runs the installation shows it as known after apply.
 
 <a id="nestedatt--installations--credentials"></a>
 ### Nested Schema for `installations.credentials`
 
 Optional:
 
-- `command` (String) A command, whose output is the value.
-- `env` (String) An environment variable.
-- `path` (String) A file.
-- `value` (String, Sensitive) The value itself, which the state keeps.
-- `value_wo` (String, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) The value itself, write-only: neither the plan nor the state keeps it, with Terraform 1.11 or later, from an ephemeral resource for instance. Terraform can't compare it: change `value_wo_version` to give a new one.
-- `value_wo_version` (String) Changed, the next apply gives `value_wo` again.
+- `command` (String) A command that prints the value.
+- `env` (String) The name of an environment variable that has the value, where Terraform runs.
+- `path` (String) The path of a file that has the value.
+- `value` (String, Sensitive) The value itself. Terraform stores it in the state.
+- `value_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) The value itself. Terraform stores it neither in a plan nor in a state. It needs Terraform 1.11 or OpenTofu 1.11.
+- `value_wo_version` (String) A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value. It can also be set with the other sources.
 
 
 <a id="nestedatt--installations--external"></a>
@@ -165,106 +170,19 @@ Optional:
 
 Optional:
 
-- `outputs` (Attributes Map) The outputs it gives, by name, each read where Terraform runs, from one source, as a credential is. (see [below for nested schema](#nestedatt--installations--external--outputs))
+- `outputs` (Attributes Map) The outputs of this installation, by name. Each one is read where Terraform runs, from one source. (see [below for nested schema](#nestedatt--installations--external--outputs))
+- `repository` (String) The repository of the bundle that this installation replaces, which the other bundles require. It is only needed if the installation does not have the name of that bundle.
 
 <a id="nestedatt--installations--external--outputs"></a>
 ### Nested Schema for `installations.external.outputs`
 
 Optional:
 
-- `command` (String) A command, whose output is the value.
-- `env` (String) An environment variable.
-- `path` (String) A file.
-- `value` (String, Sensitive) The value itself, which the state keeps.
-- `value_wo` (String, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) The value itself, write-only: neither the plan nor the state keeps it, with Terraform 1.11 or later, from an ephemeral resource for instance. Terraform can't compare it: change `value_wo_version` to give a new one.
-- `value_wo_version` (String) Changed, the next apply gives `value_wo` again.
-
-
-
-
-<a id="nestedatt--target"></a>
-### Nested Schema for `target`
-
-Required:
-
-- `orchestrator` (String) `swarm` or `compose`. Changing it replaces the stack.
-
-Optional:
-
-- `context` (String) A docker context to reach the target with, instead of `host`.
-- `host` (String) The address of the target's Docker: `tcp://`, `ssh://user@host` or `unix://`. With neither `host` nor `context`, the provider's, with its `tls`; else the environment's: `DOCKER_HOST`, the current docker context, or the local socket.
-- `images` (String) How the images reach the target: `registry`, which each node pulls them from, or `load`, into its one daemon. Default: `registry`.
-- `tls` (Attributes) The TLS of a `tcp://` host, in PEM, instead of `DOCKER_CERT_PATH` and `DOCKER_TLS_VERIFY`. Each part is read from a source, as a credential is, and the manifest keeps the source. (see [below for nested schema](#nestedatt--target--tls))
-- `volumes` (Attributes Map) The target's volume types, by name: what a volume of a bundle with that `x-nemo-volume` type is made of. The driver, its options and the provisioned directory are templates of `{{.Stack}}`, `{{.Name}}` and `{{.Options}}`. The type `records` makes the volume of the stack's records, with `nemo-records` as its `{{.Name}}`: on a swarm of several managers, a storage they all mount, where each finds the same records. Without it, the records are in a local volume of the Docker the provider reaches. (see [below for nested schema](#nestedatt--target--volumes))
-
-<a id="nestedatt--target--tls"></a>
-### Nested Schema for `target.tls`
-
-Optional:
-
-- `ca` (Attributes) The CA of the daemon's certificate. Default: the system's. (see [below for nested schema](#nestedatt--target--tls--ca))
-- `cert` (Attributes) The client's certificate, with its key. (see [below for nested schema](#nestedatt--target--tls--cert))
-- `key` (Attributes) The client's key, with its certificate. (see [below for nested schema](#nestedatt--target--tls--key))
-
-<a id="nestedatt--target--tls--ca"></a>
-### Nested Schema for `target.tls.ca`
-
-Optional:
-
-- `command` (String) A command, whose output is the value.
-- `env` (String) An environment variable.
-- `path` (String) A file.
-- `value` (String, Sensitive) The value itself, which the state keeps.
-
-
-<a id="nestedatt--target--tls--cert"></a>
-### Nested Schema for `target.tls.cert`
-
-Optional:
-
-- `command` (String) A command, whose output is the value.
-- `env` (String) An environment variable.
-- `path` (String) A file.
-- `value` (String, Sensitive) The value itself, which the state keeps.
-
-
-<a id="nestedatt--target--tls--key"></a>
-### Nested Schema for `target.tls.key`
-
-Optional:
-
-- `command` (String) A command, whose output is the value.
-- `env` (String) An environment variable.
-- `path` (String) A file.
-- `value` (String, Sensitive) The value itself, which the state keeps.
-
-
-
-<a id="nestedatt--target--volumes"></a>
-### Nested Schema for `target.volumes`
-
-Optional:
-
-- `driver` (String) The volume driver. Default: `local`.
-- `options` (Map of String) The driver's options.
-- `provision` (Attributes) A directory to create for each volume before the volume, in the storage `volume` mounts. (see [below for nested schema](#nestedatt--target--volumes--provision))
-
-<a id="nestedatt--target--volumes--provision"></a>
-### Nested Schema for `target.volumes.provision`
-
-Required:
-
-- `directory` (String) The directory, in the storage.
-- `volume` (Attributes) The storage the directory is created in. (see [below for nested schema](#nestedatt--target--volumes--provision--volume))
-
-<a id="nestedatt--target--volumes--provision--volume"></a>
-### Nested Schema for `target.volumes.provision.volume`
-
-Optional:
-
-- `driver` (String) The volume driver. Default: `local`.
-- `options` (Map of String) The driver's options.
-
+- `command` (String) A command that prints the value.
+- `env` (String) The name of an environment variable that has the value, where Terraform runs.
+- `path` (String) The path of a file that has the value.
+- `value` (String, Sensitive) The value itself. Terraform stores it in the state.
+- `value_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) The value itself. Terraform stores it neither in a plan nor in a state. It needs Terraform 1.11 or OpenTofu 1.11.
 
 
 
@@ -274,12 +192,12 @@ Optional:
 
 Optional:
 
-- `command` (String) A command, whose output is the value.
-- `env` (String) An environment variable.
-- `path` (String) A file.
-- `value` (String, Sensitive) The value itself, which the state keeps.
-- `value_wo` (String, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) The value itself, write-only: neither the plan nor the state keeps it, with Terraform 1.11 or later, from an ephemeral resource for instance. Terraform can't compare it: change `value_wo_version` to give a new one.
-- `value_wo_version` (String) Changed, the next apply gives `value_wo` again.
+- `command` (String) A command that prints the value.
+- `env` (String) The name of an environment variable that has the value, where Terraform runs.
+- `path` (String) The path of a file that has the value.
+- `value` (String, Sensitive) The value itself. Terraform stores it in the state.
+- `value_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) The value itself. Terraform stores it neither in a plan nor in a state. It needs Terraform 1.11 or OpenTofu 1.11.
+- `value_wo_version` (String) A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value. It can also be set with the other sources.
 
 
 <a id="nestedatt--installer"></a>
@@ -287,16 +205,111 @@ Optional:
 
 Optional:
 
-- `driver` (String) `docker` or `kubernetes`. Default: `docker`.
-- `kubernetes` (Attributes) The cluster of the `kubernetes` driver. (see [below for nested schema](#nestedatt--installer--kubernetes))
+- `deadline` (String) The time that one installer may run, such as `30m`. After it, nemo stops the installer, and its run has failed. Default: `1h`.
+- `driver` (String) What runs the installers: `docker` runs them on the target, and `kubernetes` as Jobs in a cluster. Default: `docker`.
+- `kubernetes` (Attributes) The settings of the `kubernetes` driver. The kubeconfig is in `installer.kubernetes` of the provider block, not in its `kubernetes`. (see [below for nested schema](#nestedatt--installer--kubernetes))
 
 <a id="nestedatt--installer--kubernetes"></a>
 ### Nested Schema for `installer.kubernetes`
 
+Required:
+
+- `namespace` (String) The namespace of the Jobs.
+
 Optional:
 
-- `kubeconfig` (String) The kubeconfig of the cluster. Default: `KUBECONFIG`, `~/.kube/config`, else the cluster Terraform runs in.
-- `namespace` (String) The namespace of the Job.
+- `context` (String) The context of the kubeconfig. Default: the one of the provider block, then the current context of the kubeconfig.
+- `gill_image` (String) The image of gill, for the bundles that nemo did not build, such as a copy in your registry. Default: `ghcr.io/sntns/gill`.
+- `grace_period` (String) How long an installer has to end when nemo stops it. Default: `30s`.
+- `ttl` (String) How long the cluster keeps a Job after its end, such as `2h`. Default: the `deadline`.
+
+
+
+<a id="nestedatt--networks"></a>
+### Nested Schema for `networks`
+
+Optional:
+
+- `attachable` (Boolean) If true, containers that are not services can join the network, on a Swarm.
+- `driver` (String) The network driver. It also replaces the options of the bundle.
+- `driver_opts` (Map of String) The options of the network driver. Plans and the state show them: do not put a password in them.
+- `enable_ipv4` (Boolean) Whether the network has IPv4.
+- `enable_ipv6` (Boolean) Whether the network has IPv6.
+- `external` (Boolean) If true, the network exists already, and is never created or removed. Only `name` can be set with it.
+- `internal` (Boolean) If true, the network has no access to the outside.
+- `ipam` (Attributes) How the addresses of the network are given. (see [below for nested schema](#nestedatt--networks--ipam))
+- `labels` (Map of String) Labels to add.
+- `name` (String) The name on the target. Default: `<stack>_<key>`, or the key if `external` is true.
+
+<a id="nestedatt--networks--ipam"></a>
+### Nested Schema for `networks.ipam`
+
+Optional:
+
+- `config` (Attributes List) The subnets of the network. (see [below for nested schema](#nestedatt--networks--ipam--config))
+- `driver` (String) What gives the addresses. Default: `default`.
+- `options` (Map of String) The options of this driver. Plans and the state show them: do not put a password in them.
+
+<a id="nestedatt--networks--ipam--config"></a>
+### Nested Schema for `networks.ipam.config`
+
+Optional:
+
+- `aux_addresses` (Map of String) Addresses that Docker must not give, by name.
+- `gateway` (String) The address of the gateway.
+- `ip_range` (String) The part of the subnet for the containers.
+- `subnet` (String) The subnet, such as `10.20.0.0/20`.
+
+
+
+
+<a id="nestedatt--target"></a>
+### Nested Schema for `target`
+
+Optional:
+
+- `context` (String) The name of a docker context, on the machine where Terraform runs. It is used instead of `host`.
+- `host` (String) The address of the Docker of the target: `tcp://`, `ssh://` or `unix://`. With `tcp://`, the TLS files of the provider block are used: this host receives them. If neither `host` nor `context` is set, those of the provider block are used.
+- `images` (String) How the target gets the images: `registry` if it pulls them from their registry, or `load` if nemo sends them to it. Default: `registry`.
+- `kubernetes` (Attributes) The settings of the `kubernetes` orchestrator. The kubeconfig is in `kubernetes` of the provider block. (see [below for nested schema](#nestedatt--target--kubernetes))
+- `orchestrator` (String) What deploys the bundles on the target: `compose`, `swarm` or `kubernetes`. The bundles that nemo built need one.
+- `socket` (String) The path of the Docker socket on the target, for the installers that run there. Set it for a rootless Docker, for example. Default: `/var/run/docker.sock`.
+- `volumes` (Attributes Map) How the target creates the volumes of each `x-nemo-volume` type, by type. `options` and `provision.directory` are templates that are rendered for each volume, with `{{.Stack}}`, `{{.Name}}` and `{{.Options}}`. With `provision`, a directory is created in a storage before the volume. Plans and the state show the options: do not put a password in them. (see [below for nested schema](#nestedatt--target--volumes))
+
+<a id="nestedatt--target--kubernetes"></a>
+### Nested Schema for `target.kubernetes`
+
+Optional:
+
+- `context` (String) The context of the kubeconfig. Default: the one of the provider block, then the current context of the kubeconfig.
+
+
+<a id="nestedatt--target--volumes"></a>
+### Nested Schema for `target.volumes`
+
+Optional:
+
+- `driver` (String) The volume driver. Default: `local`.
+- `options` (Map of String) The options of the volume driver.
+- `provision` (Attributes) A directory to create before each volume, in the storage that the volume mounts. (see [below for nested schema](#nestedatt--target--volumes--provision))
+
+<a id="nestedatt--target--volumes--provision"></a>
+### Nested Schema for `target.volumes.provision`
+
+Required:
+
+- `directory` (String) The path of the directory in the storage.
+- `volume` (Attributes) The volume that gives access to the storage. (see [below for nested schema](#nestedatt--target--volumes--provision--volume))
+
+<a id="nestedatt--target--volumes--provision--volume"></a>
+### Nested Schema for `target.volumes.provision.volume`
+
+Optional:
+
+- `driver` (String) The volume driver. Default: `local`.
+- `options` (Map of String) The options of the volume driver.
+
+
 
 
 
@@ -305,20 +318,21 @@ Optional:
 
 Optional:
 
-- `create` (String) How long the first apply may take, every installation included. Default: as long as nemo's actions take.
-- `delete` (String) How long destroying the stack may take. Default: as long as nemo's actions take.
-- `read` (String) How long reading the stack may take. Default: as long as it takes.
-- `update` (String) How long an apply may take, every installation included. Default: as long as nemo's actions take.
+- `create` (String) The time that the operation may take for all the installations, such as `30m`. After it, what still runs is stopped. Default: no limit, except the `deadline` of each installer.
+- `delete` (String) The time that the operation may take for all the installations, such as `30m`. After it, what still runs is stopped. Default: no limit, except the `deadline` of each installer.
+- `update` (String) The time that the operation may take for all the installations, such as `30m`. After it, what still runs is stopped. Default: no limit, except the `deadline` of each installer.
 
 
-<a id="nestedatt--objects"></a>
-### Nested Schema for `objects`
+<a id="nestedatt--volumes"></a>
+### Nested Schema for `volumes`
 
-Read-Only:
+Optional:
 
-- `kind` (String) `network`, `volume`, `config` or `secret`.
-- `name` (String) Its name on the target.
-- `users` (List of String) The installations that use it, by name.
+- `driver` (String) The volume driver. It replaces the type that the bundle asks for.
+- `driver_opts` (Map of String) The options of the volume driver. Plans and the state show them: do not put a password in them.
+- `external` (Boolean) If true, the volume exists already, and is never created or removed. Only `name` can be set with it.
+- `labels` (Map of String) Labels to add.
+- `name` (String) The name on the target.
 
 ## Import
 

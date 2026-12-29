@@ -82,6 +82,13 @@ func TestConvertErrorRemedy(t *testing.T) {
 			expectedDetail: `Set target.host or target.context to the Docker of swarm k2x9 and apply, to read the result of the run. Then set the current one again.`,
 		},
 		{
+			remedy: errdefs.Remedy{
+				Code:          errdefs.RemedyCopyBundle,
+				BundleAddress: "oci:/srv/my bundles/api.oci",
+			},
+			expectedDetail: "To copy the bundle: nemo bundle copy " + quoteForShell("oci:/srv/my bundles/api.oci") + " docker://REGISTRY/REPOSITORY",
+		},
+		{
 			remedy:         errdefs.Remedy{Code: errdefs.RemedyFindRecords},
 			expectedDetail: `Destroy the stack where its records are: in the state of another configuration, in a shared location, or in the folder ~/.nemo of a user.`,
 		},
@@ -151,6 +158,25 @@ func TestConvertErrorOfChangedStack(t *testing.T) {
 	}
 	if !diags.Equal(expectedDiags) {
 		t.Errorf("expected %v, got %v", expectedDiags, diags)
+	}
+}
+
+func TestQuoteForWindows(t *testing.T) {
+	testCases := map[string]string{
+		`C:\my stacks`:           `"C:\my stacks"`,
+		"a&b":                    `"a&b"`,
+		"oci:/$(calc.exe)":       "'oci:/$(calc.exe)'",
+		`\\server\c$\my records`: `'\\server\c$\my records'`,
+		`C:\ana's $files`:        `'C:\ana''s $files'`,
+		"oci:/$&calc":            "ARGUMENT",
+		"a’; calc; ‘":            "ARGUMENT",
+	}
+	for argument, expected := range testCases {
+		t.Run(argument, func(t *testing.T) {
+			if quoted := quoteForWindows(argument); quoted != expected {
+				t.Errorf("expected %s, got %s", expected, quoted)
+			}
+		})
 	}
 }
 

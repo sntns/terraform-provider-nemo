@@ -14,7 +14,7 @@ import (
 func (p *nemoProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Deploys stacks of [CNAB](https://cnab.io) bundles with [nemo](https://github.com/sntns/nemo), on a Docker engine, a Docker Swarm or a Kubernetes cluster. " +
-			"Terraform reads the provider block for every operation, also for a destroy, and never writes it in a state: give here the secrets that an uninstall needs.",
+			"Terraform reads the provider block for every operation, also for a destroy, and never writes the values of its secrets in a state: give here the secrets that an uninstall needs.",
 		Attributes: map[string]schema.Attribute{
 			// Docker of the stacks
 			"host": schema.StringAttribute{

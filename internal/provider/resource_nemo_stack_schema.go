@@ -195,14 +195,14 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 			},
 			"records": schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Where the records of the stack are, which say what is installed: a folder, such as `./records`, or `s3://BUCKET/PREFIX`. The `nemo` command and other configurations can read them there. Default: the Terraform state, in `records_json`.",
+				MarkdownDescription: "Where the records of the stack are, which say what is installed: a folder, such as `./records`, or `s3://BUCKET/PREFIX`. The `nemo` command and other configurations can read them there. A destroy runs the installers that the records name, and gives them the secrets of the provider block: protect this location like a Terraform state. Default: the Terraform state, in `records_json`.",
 			},
 
 			// Inputs of every installation
 			"parameters": schema.MapAttribute{
 				Optional:            true,
 				ElementType:         types.StringType,
-				MarkdownDescription: "Parameters, by name, for every installation whose bundle declares them. Those of an installation replace them. The state has their values: put a secret in `parameters_wo`.",
+				MarkdownDescription: "Parameters, by name, for every installation whose bundle declares them. Those of an installation replace them. The state has their values, and errors and logs can show them, even those of a sensitive variable: put a secret in `parameters_wo`.",
 			},
 			"parameters_wo": schema.MapAttribute{
 				Optional:            true,
@@ -254,7 +254,7 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 						"parameters": schema.MapAttribute{
 							Optional:            true,
 							ElementType:         types.StringType,
-							MarkdownDescription: "Parameters of this installation, by name. They replace those of the stack.",
+							MarkdownDescription: "Parameters of this installation, by name. They replace those of the stack. The state has their values, and errors and logs can show them, even those of a sensitive variable: put a secret in `parameters_wo`.",
 						},
 						"parameters_wo": schema.MapAttribute{
 							Optional:            true,

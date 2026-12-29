@@ -99,7 +99,9 @@ func (p *nemoProvider) Configure(ctx context.Context, req provider.ConfigureRequ
 }
 
 func (p *nemoProvider) Resources(context.Context) []func() resource.Resource {
-	return nil
+	return []func() resource.Resource{
+		func() resource.Resource { return NewNemoStackResource(p.engine) },
+	}
 }
 
 func (p *nemoProvider) DataSources(context.Context) []func() datasource.DataSource {

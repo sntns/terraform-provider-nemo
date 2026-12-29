@@ -1,12 +1,10 @@
 package provider
 
 import (
-	"context"
 	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
-	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 )
 
@@ -17,26 +15,6 @@ func formatDiagnostics(diagnostics []*tfprotov6.Diagnostic) string {
 	}
 	return strings.Join(texts, "\n")
 }
-
-// stackProvider has the resource nemo_stack, which the provider does not have
-// yet. It only validates.
-type stackProvider struct{ *nemoProvider }
-
-func (p stackProvider) Resources(context.Context) []func() resource.Resource {
-	return []func() resource.Resource{
-		func() resource.Resource { return schemaOnlyStack{&nemoStackResource{engine: p.engine}} },
-	}
-}
-
-type schemaOnlyStack struct{ *nemoStackResource }
-
-func (schemaOnlyStack) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
-	resp.TypeName = "nemo_stack"
-}
-func (schemaOnlyStack) Create(context.Context, resource.CreateRequest, *resource.CreateResponse) {}
-func (schemaOnlyStack) Read(context.Context, resource.ReadRequest, *resource.ReadResponse)       {}
-func (schemaOnlyStack) Update(context.Context, resource.UpdateRequest, *resource.UpdateResponse) {}
-func (schemaOnlyStack) Delete(context.Context, resource.DeleteRequest, *resource.DeleteResponse) {}
 
 func TestValidateProviderBlock(t *testing.T) {
 	testCases := []struct {
@@ -178,7 +156,7 @@ func TestValidateStack(t *testing.T) {
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			server := providerserver.NewProtocol6(stackProvider{&nemoProvider{engine: newTestEngine(t)}})()
+			server := providerserver.NewProtocol6(New("test", newTestEngine(t))())()
 			schemas, err := server.GetProviderSchema(t.Context(), &tfprotov6.GetProviderSchemaRequest{})
 			if err != nil {
 				t.Fatal(err)

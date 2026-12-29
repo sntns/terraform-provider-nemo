@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.0](https://github.com/sntns/terraform-provider-nemo/compare/v0.7.3...v0.8.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* this version does not read the states, the bundles and the configurations of version 0.7. Destroy each stack with version 0.7, without purge_on_destroy so that the volumes stay, build the bundles again with nemo 0.22 or later, then apply with this version. The guide "Upgrading to version 0.8" has the steps and the new attributes.
+
+### Features
+
+* Deploy with the new nemo, and describe the stacks as its manifest ([0773ee7](https://github.com/sntns/terraform-provider-nemo/commit/0773ee739672cfcd76722c778b8877b78071f73c))
+* Read and list the stacks of a shared location, and set their networks and volumes ([e883095](https://github.com/sntns/terraform-provider-nemo/commit/e8830952ace71540d9023fa34c5279478f4b51cf))
+
 ## [0.7.3](https://github.com/sntns/terraform-provider-nemo/compare/v0.7.2...v0.7.3) (2026-12-18)
 
 

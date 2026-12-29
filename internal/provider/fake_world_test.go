@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 
 	"github.com/sntns/nemo/pkg/bundle"
+	"github.com/sntns/nemo/pkg/contract"
 	"github.com/sntns/nemo/pkg/driver"
 	"github.com/sntns/nemo/pkg/driver/drivertest"
 	"github.com/sntns/nemo/pkg/engine"
@@ -259,6 +260,10 @@ func (s fakeStore) Delete(ctx context.Context) error {
 	return s.Store.Delete(ctx)
 }
 
+func (s fakeStore) ListStacks(ctx context.Context) ([]string, error) {
+	return s.Store.(records.StackLister).ListStacks(ctx)
+}
+
 func (w *fakeWorld) setStoreDown(isDown bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -312,6 +317,7 @@ func (w *fakeWorld) pushBundle(t *testing.T, name, version string, isBuiltByNemo
 		custom["io.nemo.contract"] = 2
 		custom["io.nemo.compose"] = map[string]any{"schemaVersion": "1.0.0", "compose": []any{map[string]any{"config": map[string]any{"services": map[string]any{name: map[string]any{"image": name}}}}}}
 		document["custom"] = custom
+		addNemoParameters(document)
 	}
 	data, err := json.Marshal(document)
 	if err != nil {
@@ -319,6 +325,31 @@ func (w *fakeWorld) pushBundle(t *testing.T, name, version string, isBuiltByNemo
 	}
 	w.bundles["docker://registry.example.com/shop/"+name+":"+version] = data
 	w.registry.Push("docker://registry.example.com/shop/"+name+":"+version, "sha256:"+strings.Repeat(name[:1], 64), data)
+}
+
+// addNemoParameters adds the parameters of every bundle that nemo builds, which have the
+// networks and the volumes of the manifest.
+func addNemoParameters(document map[string]any) {
+	definitions, _ := document["definitions"].(map[string]any)
+	if definitions == nil {
+		definitions = map[string]any{}
+	}
+	parameters, _ := document["parameters"].(map[string]any)
+	if parameters == nil {
+		parameters = map[string]any{}
+	}
+	for name, variable := range map[string]string{
+		contract.ParameterNetworks: "NEMO_NETWORKS",
+		contract.ParameterVolumes:  "NEMO_VOLUMES",
+	} {
+		definitions[name] = map[string]any{"type": "object"}
+		parameters[name] = map[string]any{
+			"definition":  name,
+			"destination": map[string]any{"env": variable},
+		}
+	}
+	document["definitions"] = definitions
+	document["parameters"] = parameters
 }
 
 // Pull reads a bundle by its digest, or by what its tag names now.

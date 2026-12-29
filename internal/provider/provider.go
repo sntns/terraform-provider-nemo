@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/list"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -13,7 +14,10 @@ import (
 	"github.com/sntns/nemo/pkg/manifest"
 )
 
-var _ provider.Provider = (*nemoProvider)(nil)
+var (
+	_ provider.Provider                  = (*nemoProvider)(nil)
+	_ provider.ProviderWithListResources = (*nemoProvider)(nil)
+)
 
 type nemoProvider struct {
 	version string
@@ -107,5 +111,12 @@ func (p *nemoProvider) Resources(context.Context) []func() resource.Resource {
 func (p *nemoProvider) DataSources(context.Context) []func() datasource.DataSource {
 	return []func() datasource.DataSource{
 		func() datasource.DataSource { return NewNemoBundleDataSource(p.engine) },
+		func() datasource.DataSource { return NewNemoStackDataSource(p.engine) },
+	}
+}
+
+func (p *nemoProvider) ListResources(context.Context) []func() list.ListResource {
+	return []func() list.ListResource{
+		func() list.ListResource { return NewNemoStackListResource(p.engine) },
 	}
 }

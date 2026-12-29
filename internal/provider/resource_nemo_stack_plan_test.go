@@ -137,6 +137,17 @@ func TestStackPlanUnknownValue(t *testing.T) {
 			knownConfiguration: fmt.Sprintf(unknownStack, "", `"shop"`, "", "parameters = {\n log-level = \"info\"\n }"),
 			expectedOperations: []string{"upgrade api"},
 		},
+		{
+			name:               "option of a volume",
+			configuration:      fmt.Sprintf(unknownStack, "", `"shop"`, "volumes = {\n data = {\n driver_opts = {\n type = terraform_data.late.output\n }\n }\n }", ""),
+			knownConfiguration: fmt.Sprintf(unknownStack, "", `"shop"`, "", ""),
+			expectedOperations: []string{"upgrade database", "upgrade api"},
+		},
+		{
+			name:               "whole map of networks",
+			configuration:      fmt.Sprintf(unknownStack, "", `"shop"`, "networks = terraform_data.late.output == \"debug\" ? { default = { internal = false } } : null", ""),
+			knownConfiguration: fmt.Sprintf(unknownStack, "", `"shop"`, "", ""),
+		},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -465,6 +476,22 @@ func TestBuildHiddenChangeWarnings(t *testing.T) {
 			name:          "parameter that the configuration changes",
 			nodes:         newUpgrade(plan.Cause{Code: plan.CauseParameterChanged, Subject: "log-level", From: "info", To: "debug"}),
 			configuration: nemoStackResourceModel{Installations: newInstallation("debug")},
+		},
+		{
+			name:  "networks and volumes that the configuration changes",
+			nodes: newUpgrade(plan.Cause{Code: plan.CauseParameterChanged, Subject: "nemo-networks"}, plan.Cause{Code: plan.CauseParameterChanged, Subject: "nemo-volumes"}, plan.Cause{Code: plan.CauseParameterChanged, Subject: "nemo-volume-types"}),
+			configuration: nemoStackResourceModel{
+				Installations: newInstallation("info"),
+				Networks:      map[string]networkModel{"default": {External: types.BoolValue(true)}},
+				Volumes:       map[string]volumeModel{"data": {External: types.BoolValue(true)}},
+				Target:        &stackTargetModel{Volumes: map[string]volumeTypeModel{"data": {}}},
+			},
+		},
+		{
+			name:             "networks and volumes that somebody else changed",
+			nodes:            newUpgrade(plan.Cause{Code: plan.CauseParameterChanged, Subject: "nemo-networks"}, plan.Cause{Code: plan.CauseParameterChanged, Subject: "nemo-volumes"}, plan.Cause{Code: plan.CauseParameterChanged, Subject: "nemo-volume-types"}),
+			configuration:    nemoStackResourceModel{Installations: newInstallation("info")},
+			expectedWarnings: "shop: reasons for the upgrades\napi: parameter nemo-networks changed; parameter nemo-volumes changed; parameter nemo-volume-types changed",
 		},
 		{
 			name:             "parameter that somebody else changed",

@@ -22,6 +22,8 @@ type nemoStackResourceModel struct {
 	Remote                 types.String                 `tfsdk:"remote"`
 	Target                 *stackTargetModel            `tfsdk:"target"`
 	Installer              *stackInstallerModel         `tfsdk:"installer"`
+	Networks               map[string]networkModel      `tfsdk:"networks"`
+	Volumes                map[string]volumeModel       `tfsdk:"volumes"`
 	Records                types.String                 `tfsdk:"records"`
 	Parameters             map[string]types.String      `tfsdk:"parameters"`
 	ParametersWO           map[string]types.String      `tfsdk:"parameters_wo"`
@@ -64,6 +66,40 @@ type volumeProvisionModel struct {
 type volumeDriverModel struct {
 	Driver  types.String            `tfsdk:"driver"`
 	Options map[string]types.String `tfsdk:"options"`
+}
+
+type networkModel struct {
+	Name       types.String            `tfsdk:"name"`
+	External   types.Bool              `tfsdk:"external"`
+	Driver     types.String            `tfsdk:"driver"`
+	DriverOpts map[string]types.String `tfsdk:"driver_opts"`
+	Internal   types.Bool              `tfsdk:"internal"`
+	Attachable types.Bool              `tfsdk:"attachable"`
+	EnableIPv4 types.Bool              `tfsdk:"enable_ipv4"`
+	EnableIPv6 types.Bool              `tfsdk:"enable_ipv6"`
+	IPAM       *networkIPAMModel       `tfsdk:"ipam"`
+	Labels     map[string]types.String `tfsdk:"labels"`
+}
+
+type networkIPAMModel struct {
+	Driver  types.String            `tfsdk:"driver"`
+	Options map[string]types.String `tfsdk:"options"`
+	Config  []networkIPAMPoolModel  `tfsdk:"config"`
+}
+
+type networkIPAMPoolModel struct {
+	Subnet       types.String            `tfsdk:"subnet"`
+	IPRange      types.String            `tfsdk:"ip_range"`
+	Gateway      types.String            `tfsdk:"gateway"`
+	AuxAddresses map[string]types.String `tfsdk:"aux_addresses"`
+}
+
+type volumeModel struct {
+	Name       types.String            `tfsdk:"name"`
+	External   types.Bool              `tfsdk:"external"`
+	Driver     types.String            `tfsdk:"driver"`
+	DriverOpts map[string]types.String `tfsdk:"driver_opts"`
+	Labels     map[string]types.String `tfsdk:"labels"`
 }
 
 type stackInstallerModel struct {

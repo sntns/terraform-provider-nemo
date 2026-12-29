@@ -28,6 +28,8 @@ func (r *nemoStackResource) expandConfiguration(configuration nemoStackResourceM
 		Remote:        configuration.Remote.ValueString(),
 		Target:        r.expandTarget(configuration.Target),
 		Installer:     r.expandInstaller(configuration.Installer),
+		Networks:      expandNetworks(configuration.Networks),
+		Volumes:       expandVolumes(configuration.Volumes),
 		Parameters:    expandParameters(configuration.Parameters, configuration.ParametersWO, configuration.ParametersWOVersion),
 		Credentials:   expandCredentials(configuration.Credentials),
 	}
@@ -83,6 +85,8 @@ func (r *nemoStackResource) expandState(state nemoStackResourceModel) *manifest.
 		Remote:        state.Remote.ValueString(),
 		Target:        r.expandTarget(state.Target),
 		Installer:     r.expandInstaller(state.Installer),
+		Networks:      expandNetworks(state.Networks),
+		Volumes:       expandVolumes(state.Volumes),
 		Parameters:    expandParameters(state.Parameters, nil, types.StringNull()),
 	}
 
@@ -210,6 +214,59 @@ type kubernetesSettings struct {
 func (s kubernetesSettings) encode() map[string]json.RawMessage {
 	document, _ := json.Marshal(s) //nolint:errcheck // texts are always valid JSON
 	return map[string]json.RawMessage{kubernetesName: document}
+}
+
+func expandNetworks(models map[string]networkModel) map[string]manifest.Network {
+	if len(models) == 0 {
+		return nil
+	}
+	networks := map[string]manifest.Network{}
+	for key, model := range models {
+		network := manifest.Network{
+			Name:       model.Name.ValueString(),
+			External:   model.External.ValueBoolPointer(),
+			Driver:     model.Driver.ValueString(),
+			Options:    expandTexts(model.DriverOpts),
+			Internal:   model.Internal.ValueBoolPointer(),
+			Attachable: model.Attachable.ValueBoolPointer(),
+			EnableIPv4: model.EnableIPv4.ValueBoolPointer(),
+			EnableIPv6: model.EnableIPv6.ValueBoolPointer(),
+			Labels:     expandTexts(model.Labels),
+		}
+		if model.IPAM != nil {
+			network.IPAM = &manifest.IPAM{
+				Driver:  model.IPAM.Driver.ValueString(),
+				Options: expandTexts(model.IPAM.Options),
+			}
+			for _, pool := range model.IPAM.Config {
+				network.IPAM.Config = append(network.IPAM.Config, manifest.IPAMPool{
+					Subnet:             pool.Subnet.ValueString(),
+					IPRange:            pool.IPRange.ValueString(),
+					Gateway:            pool.Gateway.ValueString(),
+					AuxiliaryAddresses: expandTexts(pool.AuxAddresses),
+				})
+			}
+		}
+		networks[key] = network
+	}
+	return networks
+}
+
+func expandVolumes(models map[string]volumeModel) map[string]manifest.Volume {
+	if len(models) == 0 {
+		return nil
+	}
+	volumes := map[string]manifest.Volume{}
+	for key, model := range models {
+		volumes[key] = manifest.Volume{
+			Name:     model.Name.ValueString(),
+			External: model.External.ValueBoolPointer(),
+			Driver:   model.Driver.ValueString(),
+			Options:  expandTexts(model.DriverOpts),
+			Labels:   expandTexts(model.Labels),
+		}
+	}
+	return volumes
 }
 
 func expandVolumeTypes(models map[string]volumeTypeModel) map[string]target.VolumeType {

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.2](https://github.com/sntns/terraform-provider-nemo/compare/v0.8.1...v0.8.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* Deploy with nemo 0.23.3 ([bfd0681](https://github.com/sntns/terraform-provider-nemo/commit/bfd0681aa12399ddbb4a1c4babae46227cbc20f2))
+
 ## [0.8.1](https://github.com/sntns/terraform-provider-nemo/compare/v0.8.0...v0.8.1) (2026-12-29)
 
 

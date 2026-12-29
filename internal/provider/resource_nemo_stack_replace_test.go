@@ -22,6 +22,7 @@ import (
 	"github.com/sntns/nemo/pkg/orchestrator"
 	"github.com/sntns/nemo/pkg/orchestrator/orchestratortest"
 	"github.com/sntns/nemo/pkg/records"
+	"github.com/sntns/nemo/pkg/target"
 )
 
 // addressedStack is a stack with the provider block, the attributes, the target and
@@ -898,4 +899,182 @@ func TestReadTargetAddressUnknownBlock(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Without a host, the socket is the address of the Docker: another one can be another
+// Docker. With a host, it only says where the installers find this Docker.
+func TestStackOtherSocket(t *testing.T) {
+	const socket = "\n    socket = \"/run/user/1000/docker.sock\""
+	for _, test := range []struct {
+		name           string
+		target         string
+		expectedAction plancheck.ResourceActionType
+	}{
+		{name: "without a host", target: "orchestrator = \"swarm\"", expectedAction: plancheck.ResourceActionReplace},
+		{name: "with a host", target: firstAddress, expectedAction: plancheck.ResourceActionUpdate},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			world := newFakeWorldWithTwoHosts(t)
+			world.targetsByAddress["swarm "] = world.target
+			world.targetsByAddress["swarm unix:///run/user/1000/docker.sock"] = orchestratortest.NewFakeTarget(records.TargetID{Kind: "swarm", ID: "r5t8"})
+			testresource.UnitTest(t, testresource.TestCase{
+				ProtoV6ProviderFactories: world.newProviderFactories(),
+				Steps: []testresource.TestStep{
+					{
+						Config: fmt.Sprintf(addressedStack, "", "", test.target, ""),
+					},
+					{
+						Config:           fmt.Sprintf(addressedStack, "", "", test.target+socket, ""),
+						ConfigPlanChecks: expectAction(test.expectedAction),
+					},
+				},
+			})
+		})
+	}
+}
+
+// Terraform gives neither the state nor the private state to the plan of a tainted
+// resource. The destroy still knows where the stack is, and never uses another Docker.
+func TestStackReplaceTaintedOnAnotherTarget(t *testing.T) {
+	for _, usesSharedRecords := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shared records %v", usesSharedRecords), func(t *testing.T) {
+			t.Parallel()
+			world := newFakeWorldWithTwoHosts(t)
+			otherTarget := world.targetsByAddress["swarm ssh://vm2"]
+			otherTarget.AddVolume("shop", target.Volume{Name: "shop_data"})
+			attributes := "remove_volumes_on_destroy = true"
+			if usesSharedRecords {
+				attributes += "\n  " + newRecordsAttribute(t.TempDir())
+			}
+			testresource.UnitTest(t, testresource.TestCase{
+				ProtoV6ProviderFactories: world.newProviderFactories(),
+				Steps: []testresource.TestStep{
+					{
+						Config: fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, attributes, noAddress, ""),
+						Check:  testresource.TestCheckResourceAttr("nemo_stack.shop", "installed_on", "swarm k2x9"),
+					},
+					{
+						Taint:       []string{"nemo_stack.shop"},
+						Config:      fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, attributes, noAddress, ""),
+						ExpectError: regexp.MustCompile(`The last apply of shop was on swarm k2x9`),
+					},
+					{
+						Config: fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, attributes, noAddress, ""),
+						Check: testresource.ComposeTestCheckFunc(
+							world.expectOperationsWithAddress(
+								"install database: swarm ssh://vm1",
+								"uninstall database: swarm ssh://vm1",
+								"install database: swarm ssh://vm1",
+							),
+							func(*terraform.State) error {
+								if len(otherTarget.RemovedVolumes()) > 0 {
+									return fmt.Errorf("expected no change on the other Docker, got %v", otherTarget.RemovedVolumes())
+								}
+								return nil
+							},
+						),
+					},
+				},
+			})
+		})
+	}
+}
+
+// A move to another Docker failed, then succeeds in an apply that also moves the records.
+// They still say what is on the former Docker.
+func TestStackMoveRecordsOfLeftTarget(t *testing.T) {
+	t.Parallel()
+	world := newFakeWorldWithTwoHosts(t)
+	folder := t.TempDir()
+	testresource.UnitTest(t, testresource.TestCase{
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
+			{
+				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, "", noAddress, ""),
+			},
+			{
+				PreConfig:   func() { world.setFailure("api", "disk full") },
+				Config:      fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, "", noAddress, apiInstallation),
+				ExpectError: regexp.MustCompile("disk full"),
+			},
+			{
+				PreConfig: func() { world.setFailure("api", "") },
+				Config:    fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, newRecordsAttribute(folder), noAddress, apiInstallation),
+				Check: func(*terraform.State) error {
+					installedTargets := listInstalledTargets(world.readRecords(t, folder))
+					expectedTargets := []records.TargetID{{Kind: "swarm", ID: "k2x9"}, {Kind: "swarm", ID: "p7q1"}}
+					if !slices.Equal(installedTargets, expectedTargets) {
+						return fmt.Errorf("expected the records of %v, got %v", expectedTargets, installedTargets)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// The Docker answers, and the configuration has a mistake. Nothing says to forget the
+// stack.
+func TestExplainDeadTargetWithInvalidManifest(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		providerBlock string
+		configuration string
+	}{
+		{
+			name:          "no remote",
+			providerBlock: `{}`,
+			configuration: `{"name": "shop", "target": {"orchestrator": "swarm"}, "installations": {"api": {"version": "1.4.0"}}}`,
+		},
+		{
+			name:          "a TLS file that does not exist",
+			providerBlock: `{"tls": {"ca": {"path": "/does/not/exist.pem"}}}`,
+			configuration: `{"name": "shop", "target": {"orchestrator": "swarm", "host": "tcp://vm1:2376"}}`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			world := newFakeWorld(t)
+			stackResource := &nemoStackResource{
+				engine:       world.engine,
+				providerData: configureProvider(t, test.providerBlock),
+			}
+			model := decodeStackModel(t, test.configuration)
+			stack := newStack(stackResource.expandConfiguration(model), model.Records, model.RecordsJSON, records.TargetID{})
+			diags := stackResource.explainDeadTarget(t.Context(), stack, model)
+			if len(diags) > 0 {
+				t.Errorf("expected no advice, got %v", diags)
+			}
+		})
+	}
+}
+
+// The provider block gives the host, which this plan does not know. The socket only says
+// where the installers find this Docker.
+func TestStackOtherSocketWithUnknownHost(t *testing.T) {
+	t.Parallel()
+	const machine = `
+resource "terraform_data" "%s" {
+  input = "ssh://vm1"
+}
+`
+	world := newFakeWorldWithTwoHosts(t)
+	firstMachine := fmt.Sprintf(machine, "first")
+	secondMachine := fmt.Sprintf(machine, "second")
+	newTarget := noAddress + "\n    socket = \"/run/user/1000/docker.sock\""
+	testresource.UnitTest(t, testresource.TestCase{
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.SkipBelow(tfversion.Version1_4_0),
+		},
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
+			{
+				Config: firstMachine + fmt.Sprintf(addressedStack, "host = terraform_data.first.output", "", noAddress, ""),
+			},
+			{
+				Config:           firstMachine + secondMachine + fmt.Sprintf(addressedStack, "host = terraform_data.second.output", "", newTarget, ""),
+				ConfigPlanChecks: expectAction(plancheck.ResourceActionUpdate),
+			},
+		},
+	})
 }

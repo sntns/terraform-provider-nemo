@@ -59,11 +59,19 @@ func TestConvertErrorRemedy(t *testing.T) {
 		},
 		{
 			remedy: errdefs.Remedy{
+				Code:   errdefs.RemedyUninstallFromTarget,
+				Stack:  "shop",
+				Target: "swarm k2x9",
+			},
+			expectedDetail: `If the stack is no longer wanted there, uninstall it with the configuration that installed it. If a move of this resource that failed left it there, remove it by hand. If swarm k2x9 no longer exists, run nemo stack rm shop --target swarm:k2x9 --records RECORDS --force, where RECORDS is the attribute records of the resource. If the resource has none, first set one and apply.`,
+		},
+		{
+			remedy: errdefs.Remedy{
 				Code:         errdefs.RemedyRestoreInstaller,
 				Installation: "api",
 				Stack:        "shop",
 			},
-			expectedDetail: `If the bundle no longer exists anywhere, remove by hand the resources with the label io.nemo.installation=api, then run terraform state rm nemo_stack.NAME to remove the whole stack from the state.`,
+			expectedDetail: `If the bundle no longer exists anywhere, remove by hand the resources with both labels io.nemo.stack=shop and io.nemo.installation=api, then run terraform state rm nemo_stack.NAME to remove the whole stack from the state.`,
 		},
 		{
 			remedy: errdefs.Remedy{
@@ -132,6 +140,17 @@ func TestConvertErrorAttribute(t *testing.T) {
 				t.Errorf("expected the path %q, got %q", testCase.expectedPath, attributePath)
 			}
 		})
+	}
+}
+
+func TestConvertErrorOfChangedStack(t *testing.T) {
+	collector := newEventCollector(t.Context())
+	diags := collector.buildDiagnostics(nil, errdefs.Errorf(errdefs.ErrConflict, "stack shop changed since the plan was made. Plan again"))
+	expectedDiags := diag.Diagnostics{
+		diag.NewErrorDiagnostic("nemo: the stack changed since the plan", "stack shop changed since the plan was made. Plan again"),
+	}
+	if !diags.Equal(expectedDiags) {
+		t.Errorf("expected %v, got %v", expectedDiags, diags)
 	}
 }
 

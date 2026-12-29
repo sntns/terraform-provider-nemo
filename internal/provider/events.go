@@ -199,8 +199,16 @@ func (c *eventCollector) buildDiagnostics(result *engine.Result, err error) diag
 	}
 	var applyError *engine.ApplyError
 	if !errors.As(err, &applyError) {
+		if errors.Is(err, errdefs.ErrConflict) && result == nil {
+			diags.AddError("nemo: the stack changed since the plan", err.Error())
+			return diags
+		}
 		diags.Append(convertError(err)...)
-		return diags
+		if result == nil {
+			return diags
+		}
+		// The nodes have ended, then the records could not be saved or unlocked.
+		applyError = &engine.ApplyError{Result: result}
 	}
 
 	// Nodes that failed

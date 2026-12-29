@@ -10,6 +10,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/sntns/nemo/pkg/manifest"
 )
 
 // exactlyOneOfValidator checks that an object has exactly one of these
@@ -55,6 +57,26 @@ func (v exactlyOneOfValidator) ValidateObject(ctx context.Context, req validator
 	// known.
 	if !hasUnknownValue {
 		resp.Diagnostics.AddAttributeError(req.Path, "Set "+v.Description(ctx), "None of these attributes is set.")
+	}
+}
+
+// stackNameValidator checks the name of a stack as nemo does.
+type stackNameValidator struct{}
+
+func (v stackNameValidator) Description(context.Context) string {
+	return "lowercase letters, digits, - and _, starting with a letter or a digit"
+}
+
+func (v stackNameValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v stackNameValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if err := manifest.ValidateStackName(req.ConfigValue.ValueString()); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, err.Error(), "")
 	}
 }
 

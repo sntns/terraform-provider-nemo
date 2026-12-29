@@ -9,13 +9,16 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	testresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfversion"
 
 	"github.com/sntns/nemo/pkg/driver"
+	"github.com/sntns/nemo/pkg/engine"
 	"github.com/sntns/nemo/pkg/event"
+	"github.com/sntns/nemo/pkg/orchestrator"
 	"github.com/sntns/nemo/pkg/orchestrator/orchestratortest"
 	"github.com/sntns/nemo/pkg/records"
 	"github.com/sntns/nemo/pkg/target"
@@ -651,32 +654,32 @@ func TestFindLeftTargets(t *testing.T) {
 		},
 		{
 			name:     "failed update without a move",
-			state:    nemoStackResourceModel{lastAppliedTargetID: first},
+			state:    nemoStackResourceModel{InstalledOn: types.StringValue(first.String())},
 			targetID: first,
 			expected: []records.TargetID{},
 		},
 		{
 			name:     "failed move",
-			state:    nemoStackResourceModel{lastAppliedTargetID: first},
+			state:    nemoStackResourceModel{InstalledOn: types.StringValue(first.String())},
 			targetID: second,
 			expected: []records.TargetID{first},
 		},
 		{
 			name:     "second failed move",
-			state:    nemoStackResourceModel{lastAppliedTargetID: second, leftTargetIDs: []records.TargetID{first}},
+			state:    nemoStackResourceModel{InstalledOn: types.StringValue(second.String()), leftTargetIDs: []records.TargetID{first}},
 			targetID: third,
 			expected: []records.TargetID{first, second},
 		},
 		{
 			name:         "successful return",
-			state:        nemoStackResourceModel{lastAppliedTargetID: second, leftTargetIDs: []records.TargetID{first}},
+			state:        nemoStackResourceModel{InstalledOn: types.StringValue(second.String()), leftTargetIDs: []records.TargetID{first}},
 			targetID:     first,
 			isSuccessful: true,
 			expected:     []records.TargetID{},
 		},
 		{
 			name:         "successful move",
-			state:        nemoStackResourceModel{lastAppliedTargetID: first},
+			state:        nemoStackResourceModel{InstalledOn: types.StringValue(first.String())},
 			targetID:     second,
 			isSuccessful: true,
 			expected:     []records.TargetID{},
@@ -931,6 +934,33 @@ func TestStackApplyAfterImport(t *testing.T) {
 	})
 }
 
+// terraform query -generate-config-out writes an import block with the identity.
+func TestStackApplyAfterImportByIdentity(t *testing.T) {
+	t.Parallel()
+	world := newFakeWorld(t)
+	folder := t.TempDir()
+	world.upFromAnotherClient(t, folder)
+	importBlock := fmt.Sprintf(`
+import {
+  to = nemo_stack.shop
+  identity = {
+    name    = "shop"
+    records = %q
+  }
+}
+`, folder)
+	testresource.UnitTest(t, testresource.TestCase{
+		TerraformVersionChecks:   []tfversion.TerraformVersionCheck{tfversion.SkipBelow(tfversion.Version1_12_0)},
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
+			{
+				Config: newShopStack(newRecordsAttribute(folder)) + importBlock,
+				Check:  world.expectOperations("install database", "install api", "upgrade api"),
+			},
+		},
+	})
+}
+
 // The subnet of the network changes: the plan says that the network is created again. The
 // stack then uses a network that is not its own, and a destroy leaves it.
 func TestStackNetworks(t *testing.T) {
@@ -999,6 +1029,142 @@ func TestStackNetworks(t *testing.T) {
 			{
 				Config:      newNetwork("external = true\n      driver = \"overlay\""),
 				ExpectError: regexp.MustCompile("only name is accepted with external"),
+			},
+		},
+	})
+}
+
+// The provider block leads to a Docker where another configuration has the same stack,
+// with its records in its own state. Only the Docker says that it is there.
+func TestStackMoveToTargetOfAnotherState(t *testing.T) {
+	for _, isUninstalledFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("uninstalled first %v", isUninstalledFirst), func(t *testing.T) {
+			t.Parallel()
+			world := newFakeWorldWithTwoHosts(t)
+			folder := t.TempDir()
+			firstConfiguration := fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, newRecordsAttribute(folder), noAddress, "")
+			newConfiguration := fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, newRecordsAttribute(folder), noAddress, "")
+			expectedOperations := []string{"install database: swarm ssh://vm1"}
+			if isUninstalledFirst {
+				newConfiguration = fmt.Sprintf(addressedStack, "", newRecordsAttribute(folder), secondAddress, "")
+				expectedOperations = append(expectedOperations, "uninstall database: swarm ssh://vm1")
+			}
+			testresource.UnitTest(t, testresource.TestCase{
+				ProtoV6ProviderFactories: world.newProviderFactories(),
+				Steps: []testresource.TestStep{
+					{
+						Config: firstConfiguration,
+					},
+					{
+						PreConfig: func() {
+							world.targetsByAddress["swarm ssh://vm2"].AddService("shop", orchestrator.Service{Name: "shop_database", Installation: "database"}, "")
+							if !isUninstalledFirst {
+								return
+							}
+							stack := newSharedStack("shop", folder)
+							stack.Manifest.Target.Host = "ssh://vm1"
+							if _, err := world.engine.Down(t.Context(), stack, engine.DownOptions{}); err != nil {
+								t.Fatal(err)
+							}
+						},
+						Config:      newConfiguration,
+						ExpectError: regexp.MustCompile(`(?s)shop: the stack already exists, with database.*interrupted.*terraform\s+import`),
+					},
+					{
+						Config:   firstConfiguration,
+						PlanOnly: true,
+						// After the uninstall, the plan installs it again.
+						ExpectNonEmptyPlan: isUninstalledFirst,
+						Check:              world.expectOperationsWithAddress(expectedOperations...),
+					},
+				},
+			})
+		})
+	}
+}
+
+// The host was wrong, and the apply has installed the stack there. The user sets it back:
+// the services of the first Docker are those of this stack.
+func TestStackReturnAfterMove(t *testing.T) {
+	t.Parallel()
+	world := newFakeWorldWithTwoHosts(t)
+	firstConfiguration := fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, "", noAddress, "")
+	testresource.UnitTest(t, testresource.TestCase{
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
+			{
+				Config: firstConfiguration,
+			},
+			{
+				PreConfig: func() {
+					world.target.AddService("shop", orchestrator.Service{Name: "shop_database", Installation: "database"}, "")
+				},
+				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, "", noAddress, ""),
+			},
+			{
+				Config: firstConfiguration,
+				Check:  testresource.TestCheckResourceAttr("nemo_stack.shop", "installed_on", "swarm k2x9"),
+			},
+		},
+	})
+}
+
+// Each of the two locations may have the stack of somebody else on the new Docker.
+func TestStackMoveWithItsRecords(t *testing.T) {
+	t.Parallel()
+	world := newFakeWorldWithTwoHosts(t)
+	firstRecords := newRecordsAttribute(t.TempDir())
+	secondRecords := newRecordsAttribute(t.TempDir())
+	testresource.UnitTest(t, testresource.TestCase{
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
+			{
+				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, firstRecords, noAddress, ""),
+			},
+			{
+				Config:      fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, secondRecords, noAddress, ""),
+				ExpectError: regexp.MustCompile("shop cannot change its records and its target in the same apply"),
+			},
+			{
+				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, secondRecords, noAddress, ""),
+			},
+			{
+				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, secondRecords, noAddress, ""),
+				Check:  testresource.TestCheckResourceAttr("nemo_stack.shop", "installed_on", "swarm p7q1"),
+			},
+		},
+	})
+}
+
+// A move failed half way, and an installation was then removed from the configuration.
+// Back on the first Docker, it is uninstalled from there.
+func TestStackReturnAfterRemovedInstallation(t *testing.T) {
+	t.Parallel()
+	world := newFakeWorldWithTwoHosts(t)
+	testresource.UnitTest(t, testresource.TestCase{
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
+			{
+				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, "", noAddress, apiInstallation),
+			},
+			{
+				PreConfig:   func() { world.setFailure("api", "disk full") },
+				Config:      fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, "", noAddress, apiInstallation),
+				ExpectError: regexp.MustCompile("disk full"),
+			},
+			{
+				PreConfig: func() { world.setFailure("api", "") },
+				Config:    fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, "", noAddress, ""),
+			},
+			{
+				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, "", noAddress, ""),
+				Check: func(*terraform.State) error {
+					operations := world.listOperationsWithAddress()
+					if !slices.Contains(operations, "uninstall api: swarm ssh://vm1") {
+						return fmt.Errorf("expected the uninstall of api from vm1, got %q", operations)
+					}
+					return nil
+				},
 			},
 		},
 	})

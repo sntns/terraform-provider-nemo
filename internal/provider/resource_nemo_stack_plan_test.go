@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -533,4 +534,167 @@ func TestBuildHiddenChangeWarnings(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The tag 1.0 names the bundle 1.0.0. The error says so, and not that the stack changed.
+func TestStackPlanOtherBundleVersion(t *testing.T) {
+	t.Parallel()
+	world := newFakeWorld(t)
+	world.registry.Push("docker://registry.example.com/shop/legacy:1.0", "sha256:"+strings.Repeat("e", 64), world.bundles["docker://registry.example.com/shop/legacy:1.0.0"])
+	testresource.UnitTest(t, testresource.TestCase{
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
+			{
+				Config:      strings.Replace(newShopStack(), `"16.2.0"`+"\n    }", `"16.2.0"`+"\n    }\n    legacy = {\n      version = \"1.0\"\n    }", 1),
+				ExpectError: regexp.MustCompile(`Error: legacy: \S+ has version 1\.0\.0`),
+			},
+		},
+	})
+}
+
+// The plan of a create checks the location of the records too.
+func TestStackPlanCreateWithWrongRecords(t *testing.T) {
+	t.Parallel()
+	world := newFakeWorld(t)
+	testresource.UnitTest(t, testresource.TestCase{
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
+			{
+				Config:      newShopStack(newRecordsAttribute("records")),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`for a\s+folder,\s+write\s+./records`),
+			},
+		},
+	})
+}
+
+const bundleFileStack = `
+resource "nemo_stack" "shop" {
+  name = "shop"
+
+  target = {
+    orchestrator = "swarm"
+  }
+
+  installations = {
+    database = {
+      file = "./database.json"
+    }
+  }
+}
+
+resource "terraform_data" "dependent" {
+  triggers_replace = nemo_stack.shop.outputs["database"]["url"]
+}
+`
+
+// The same bundle file is in another folder, as for a CI that has a new folder each time.
+// Only its address changes in the records: what uses the outputs is not replaced.
+func TestStackPlanBundleFileInOtherFolder(t *testing.T) {
+	world := newFakeWorld(t)
+	folders := []string{}
+	for range 2 {
+		folder, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		folders = append(folders, folder)
+		world.registry.Push(filepath.Join(folder, "database.json"), "sha256:"+strings.Repeat("d", 64), world.bundles["docker://registry.example.com/shop/database:16.2.0"])
+	}
+	t.Chdir(folders[0])
+	testresource.UnitTest(t, testresource.TestCase{
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
+			{
+				Config: bundleFileStack,
+			},
+			{
+				PreConfig: func() { t.Chdir(folders[1]) },
+				Config:    bundleFileStack,
+				ConfigPlanChecks: testresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("nemo_stack.shop", plancheck.ResourceActionUpdate),
+						plancheck.ExpectResourceAction("terraform_data.dependent", plancheck.ResourceActionNoop),
+					},
+				},
+				Check: world.expectOperations("install database"),
+			},
+		},
+	})
+}
+
+// A parameter is only known during the apply, but not the address of the bundles. The
+// plan of a replacement checks them, because it uninstalls the former stack first.
+func TestStackPlanUnknownValueWithWrongBundle(t *testing.T) {
+	const lateParameter = `parameters = {
+        log-level = terraform_data.late.output
+      }`
+	configuration := fmt.Sprintf(unknownStack, "", `"shop"`, "", "")
+	for _, test := range []struct {
+		name          string
+		stackName     string
+		version       string
+		expectedError string
+	}{
+		{name: "replacement", stackName: "store", version: "99.0.0", expectedError: `api:.*99\.0\.0`},
+		{name: "wrong name", stackName: "My Store", version: "1.4.0", expectedError: "invalid stack name My Store"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			world := newFakeWorld(t)
+			newConfiguration := fmt.Sprintf(unknownStack, "", `"`+test.stackName+`"`, "", lateParameter) + lateValue
+			newConfiguration = strings.Replace(newConfiguration, `"1.4.0"`, `"`+test.version+`"`, 1)
+			testresource.UnitTest(t, testresource.TestCase{
+				TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+					tfversion.SkipBelow(tfversion.Version1_4_0),
+				},
+				ProtoV6ProviderFactories: world.newProviderFactories(),
+				Steps: []testresource.TestStep{
+					{
+						Config: configuration,
+					},
+					{
+						Config:      newConfiguration,
+						ExpectError: regexp.MustCompile(test.expectedError),
+					},
+					{
+						Config: configuration,
+						Check:  world.expectOperations("install database", "install api"),
+					},
+				},
+			})
+		})
+	}
+}
+
+// Another resource of the same apply pushes the bundle: the plan of a create does not
+// refuse it.
+func TestStackPlanBundleOfSameApply(t *testing.T) {
+	t.Parallel()
+	const lateParameter = `parameters = {
+        log-level = terraform_data.late.output
+      }`
+	world := newFakeWorld(t)
+	configuration := fmt.Sprintf(unknownStack, "", `"shop"`, "", lateParameter) + lateValue
+	configuration = strings.Replace(configuration, "    api = {", "    vendor = {\n      version = \"1.0.0\"\n    }\n    api = {", 1)
+	testresource.UnitTest(t, testresource.TestCase{
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.SkipBelow(tfversion.Version1_4_0),
+		},
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
+			{
+				Config: configuration,
+				ConfigPlanChecks: testresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						afterPlan(func() {
+							world.pushBundle(t, "vendor", "1.0.0", true, map[string]any{})
+							world.driver.RegisterProgram(formatInstallerImage("vendor", "1.0.0"), succeedInstaller)
+						}),
+					},
+				},
+				Check: testresource.TestCheckResourceAttr("nemo_stack.shop", "installed.vendor", "1.0.0"),
+			},
+		},
+	})
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -19,7 +21,7 @@ import (
 // These descriptions are used by several attributes.
 const (
 	writeOnlyDescription    = "Terraform stores it neither in a plan nor in a state. It needs Terraform 1.11 or OpenTofu 1.11."
-	valueVersionDescription = "A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value."
+	valueVersionDescription = "A version of the value, which can be any text. If it is set, the installations that take the value are upgraded when this version changes, and not when only the value changes. If it is not set, nemo compares a salted digest of the value, which is in the state or in `records`: who reads it can find a short value, such as a PIN."
 	timeoutDescription      = "The time that the operation may take for all the installations, such as `30m`. After it, what still runs is stopped. Default: no limit, except the `deadline` of each installer."
 )
 
@@ -34,6 +36,9 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 				MarkdownDescription: "The name of the stack on its target. If it changes, the stack is replaced: it is destroyed, then created again. Do not use `create_before_destroy`: the create fails if the stack is still there.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
+				},
+				Validators: []validator.String{
+					stackNameValidator{},
 				},
 			},
 			"remote": schema.StringAttribute{
@@ -84,6 +89,9 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 						Optional: true,
 						MarkdownDescription: "How the target creates the volumes of each `x-nemo-volume` type, by type. `options` and `provision.directory` are templates that are rendered for each volume, with `{{.Stack}}`, `{{.Name}}` and `{{.Options}}`. " +
 							"With `provision`, a directory is created in a storage before the volume. Plans and the state show the options: do not put a password in them.",
+						Validators: []validator.Map{
+							mapvalidator.NoNullValues(),
+						},
 						NestedObject: schema.NestedAttributeObject{
 							Attributes: map[string]schema.Attribute{
 								"driver": schema.StringAttribute{
@@ -144,14 +152,14 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 				Attributes: map[string]schema.Attribute{
 					"driver": schema.StringAttribute{
 						Optional:            true,
-						MarkdownDescription: "What runs the installers: `docker` runs them on the target, and `kubernetes` as Jobs in a cluster. Default: `docker`.",
+						MarkdownDescription: "What runs the installers: `docker` runs them on the target, and `kubernetes` as Jobs in a cluster. Default: `docker`. If the target is a cluster, `docker` runs them on the Docker that the `docker` command uses where Terraform runs, and not on the one of the provider block.",
 						Validators: []validator.String{
 							stringvalidator.OneOf(r.engine.ListDrivers()...),
 						},
 					},
 					"deadline": schema.StringAttribute{
 						Optional:            true,
-						MarkdownDescription: "The time that one installer may run, such as `30m`. After it, nemo stops the installer, and its run has failed. Default: `1h`.",
+						MarkdownDescription: "The time that one installer may run, such as `30m`. After it, nemo stops the installer, and its run has failed. Default: `1h`. An action of a bundle that nemo built also stops after 5 minutes: the parameter `nemo-timeout` of the installation changes this.",
 						Validators: []validator.String{
 							durationValidator{},
 						},
@@ -197,6 +205,9 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 				Optional: true,
 				MarkdownDescription: "Changes to the networks of the bundles, by their key in the bundles. `default` is the network of the services that name none. What is set here is merged over what the bundle declares. " +
 					"If a network changes, it is created again, and the services of the stack on it stop during this time.",
+				Validators: []validator.Map{
+					mapvalidator.NoNullValues(),
+				},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"name": schema.StringAttribute{
@@ -248,6 +259,9 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 								"config": schema.ListNestedAttribute{
 									Optional:            true,
 									MarkdownDescription: "The subnets of the network.",
+									Validators: []validator.List{
+										listvalidator.NoNullValues(),
+									},
 									NestedObject: schema.NestedAttributeObject{
 										Attributes: map[string]schema.Attribute{
 											"subnet": schema.StringAttribute{
@@ -284,6 +298,9 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 				Optional: true,
 				MarkdownDescription: "Changes to the volumes of the bundles, by their key in the bundles. What is set here is merged over what the bundle declares. " +
 					"A volume that exists keeps its settings, because its data would be lost: such a change is an error. To say how the target creates all the volumes of a type, use `target.volumes`.",
+				Validators: []validator.Map{
+					mapvalidator.NoNullValues(),
+				},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"name": schema.StringAttribute{
@@ -313,7 +330,7 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 			},
 			"records": schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Where the records of the stack are, which say what is installed: a folder, such as `./records`, or `s3://BUCKET/PREFIX`. The `nemo` command and other configurations can read them there. A destroy runs the installers that the records name, and gives them the secrets of the provider block: protect this location like a Terraform state. Default: the Terraform state, in `records_json`.",
+				MarkdownDescription: "Where the records of the stack are, which say what is installed: a folder, such as `./records`, or `s3://BUCKET/PREFIX`. The `nemo` command and other configurations can read them there. Who can write there can run a program on the Docker, even with a plan, and receive the secrets of the provider block and the `docker login` of the user who runs Terraform: protect this location like a Terraform state. Default: the Terraform state, in `records_json`.",
 			},
 
 			// Inputs of every installation
@@ -342,6 +359,9 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 			"credentials": schema.MapNestedAttribute{
 				Optional:            true,
 				MarkdownDescription: "Credentials, by name, for every installation whose bundle declares them. Those of an installation replace them. A destroy only uses those of the provider block.",
+				Validators: []validator.Map{
+					mapvalidator.NoNullValues(),
+				},
 				NestedObject: schema.NestedAttributeObject{
 					Validators: []validator.Object{exactlyOneOfValidator{attributeNames: sourceNames}},
 					Attributes: credentialAttributes(),
@@ -352,6 +372,9 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 			"installations": schema.MapNestedAttribute{
 				Required:            true,
 				MarkdownDescription: "The installations of the stack, by name.",
+				Validators: []validator.Map{
+					mapvalidator.NoNullValues(),
+				},
 				NestedObject: schema.NestedAttributeObject{
 					Validators: []validator.Object{
 						exactlyOneOfValidator{attributeNames: []string{"version", "file", "external"}},
@@ -394,6 +417,9 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 						"credentials": schema.MapNestedAttribute{
 							Optional:            true,
 							MarkdownDescription: "Credentials of this installation, by name. They replace those of the stack.",
+							Validators: []validator.Map{
+								mapvalidator.NoNullValues(),
+							},
 							NestedObject: schema.NestedAttributeObject{
 								Validators: []validator.Object{exactlyOneOfValidator{attributeNames: sourceNames}},
 								Attributes: credentialAttributes(),
@@ -418,7 +444,10 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 								},
 								"outputs": schema.MapNestedAttribute{
 									Optional:            true,
-									MarkdownDescription: "The outputs of this installation, by name. Each one is read where Terraform runs, from one source.",
+									MarkdownDescription: "The outputs of this installation, by name. Each one is read where Terraform runs, from one source. A destroy only has those of `value`: if a bundle needs another one to uninstall, give this parameter in the provider block.",
+									Validators: []validator.Map{
+										mapvalidator.NoNullValues(),
+									},
 									NestedObject: schema.NestedAttributeObject{
 										Validators: []validator.Object{exactlyOneOfValidator{attributeNames: sourceNames}},
 										Attributes: sourceAttributes(),
@@ -462,6 +491,10 @@ func (r *nemoStackResource) Schema(ctx context.Context, _ resource.SchemaRequest
 				Computed:            true,
 				ElementType:         types.StringType,
 				MarkdownDescription: "The version of each installation of the records. An installation that was removed from the configuration is also there, until the next apply uninstalls it.",
+			},
+			"installed_on": schema.StringAttribute{
+				Computed:            true,
+				MarkdownDescription: "The Docker or the cluster where the last apply installed the stack, by its own identity, such as `swarm k2x9`. It is null for a stack that never had a target. After an import, it is null until the first apply.",
 			},
 			"outputs": schema.MapAttribute{
 				Computed:            true,

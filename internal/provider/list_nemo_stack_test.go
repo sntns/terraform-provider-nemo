@@ -5,11 +5,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/list"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	testresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/querycheck"
@@ -18,6 +21,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/tfversion"
 
 	"github.com/sntns/nemo/pkg/engine"
+	"github.com/sntns/nemo/pkg/manifest"
 )
 
 // terraform query finds the stacks that a shared folder has the records of. One that was
@@ -98,10 +102,106 @@ func TestStackListLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stackList := NewNemoStackListResource(world.engine)
+	stackNames := []string{}
+	for _, result := range world.listStacks(t, folder, 2) {
+		stackNames = append(stackNames, result.DisplayName)
+		isBroken := result.DisplayName == "broken"
+		if result.Diagnostics.HasError() != isBroken {
+			t.Errorf("expected an error for broken only, got for %s: %v", result.DisplayName, result.Diagnostics)
+		}
+	}
+	if expected := []string{"broken", "shop"}; !slices.Equal(stackNames, expected) {
+		t.Errorf("expected the stacks %q, got %q", expected, stackNames)
+	}
+}
+
+// The configuration to import names a bundle as its installation does: with its tag, or
+// with its file.
+func TestStackListAddresses(t *testing.T) {
+	world := newFakeWorld(t)
+	folder := t.TempDir()
+	bundleFile := filepath.Join(t.TempDir(), "legacy.cnab")
+	world.registry.Push("docker://registry.example.com/shop/database:v16.2.0", "sha256:"+strings.Repeat("d", 64), world.bundles["docker://registry.example.com/shop/database:16.2.0"])
+	world.registry.Push(bundleFile, "sha256:"+strings.Repeat("a", 64), world.bundles["docker://registry.example.com/shop/api:1.4.0"])
+	stack := newSharedStack("shop", folder)
+	stack.Manifest.Installations = []manifest.Installation{
+		{
+			Name:   "database",
+			Bundle: manifest.BundleRef{Version: "v16.2.0"},
+		},
+		{
+			Name:   "api",
+			Bundle: manifest.BundleRef{File: bundleFile},
+		},
+	}
+	if _, err := world.engine.Up(t.Context(), stack, engine.UpOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	results := world.listStacks(t, folder, 0)
+
+	if len(results) != 1 || results[0].Diagnostics.HasError() {
+		t.Fatalf("expected one stack, got %v", results)
+	}
+	var databaseVersion, apiFile, apiVersion types.String
+	installationsPath := path.Root("installations")
+	results[0].Resource.GetAttribute(t.Context(), installationsPath.AtMapKey("database").AtName("version"), &databaseVersion)
+	results[0].Resource.GetAttribute(t.Context(), installationsPath.AtMapKey("api").AtName("file"), &apiFile)
+	results[0].Resource.GetAttribute(t.Context(), installationsPath.AtMapKey("api").AtName("version"), &apiVersion)
+	if databaseVersion.ValueString() != "v16.2.0" || apiFile.ValueString() != bundleFile || !apiVersion.IsNull() {
+		t.Errorf("expected the tag v16.2.0 and the file %s, got %s, %s and the version %s", bundleFile, databaseVersion, apiFile, apiVersion)
+	}
+}
+
+// The stack was on two Dockers, and the last command uninstalled it from one.
+func TestStackListAfterDownOnOneOfTwoTargets(t *testing.T) {
+	world := newFakeWorldWithTwoHosts(t)
+	folder := t.TempDir()
+	firstStack := newSharedStack("shop", folder)
+	firstStack.Manifest.Target.Host = "ssh://vm1"
+	secondStack := newSharedStack("shop", folder)
+	secondStack.Manifest.Target.Host = "ssh://vm2"
+	// One installation is on no Docker, so it stays after the first uninstall.
+	t.Setenv("VENDOR_TOKEN", "s3cret")
+	for _, stack := range []engine.Stack{firstStack, secondStack} {
+		stack.Manifest.Installations = append(stack.Manifest.Installations, manifest.Installation{
+			Name:   "legacy",
+			Bundle: manifest.BundleRef{Version: "1.0.0"},
+		})
+		stack.Manifest.Credentials = []manifest.Credential{
+			{
+				Name:   "vendor-token",
+				Source: manifest.Source{Key: "env", Value: "VENDOR_TOKEN"},
+			},
+		}
+		if _, err := world.engine.Up(t.Context(), stack, engine.UpOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := world.engine.Down(t.Context(), secondStack, engine.DownOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	results := world.listStacks(t, folder, 0)
+
+	if len(results) != 1 || results[0].Diagnostics.HasError() {
+		t.Fatalf("expected one stack, got %v", results)
+	}
+	var databaseVersion types.String
+	results[0].Resource.GetAttribute(t.Context(), path.Root("installations").AtMapKey("database").AtName("version"), &databaseVersion)
+	if databaseVersion.ValueString() != "16.2.0" {
+		t.Errorf("expected the installation of the other Docker, got the version %s", databaseVersion)
+	}
+}
+
+// listStacks returns the results of a query on a shared folder. If limit is 0, there is
+// none.
+func (w *fakeWorld) listStacks(t *testing.T, folder string, limit int64) []list.ListResult {
+	t.Helper()
+	stackList := NewNemoStackListResource(w.engine)
 	var listSchema list.ListResourceSchemaResponse
 	stackList.ListResourceConfigSchema(t.Context(), list.ListResourceSchemaRequest{}, &listSchema)
-	stackResource := &nemoStackResource{engine: world.engine}
+	stackResource := &nemoStackResource{engine: w.engine}
 	var stackSchema resource.SchemaResponse
 	stackResource.Schema(t.Context(), resource.SchemaRequest{}, &stackSchema)
 	var identitySchema resource.IdentitySchemaResponse
@@ -112,22 +212,11 @@ func TestStackListLimit(t *testing.T) {
 			Raw:    decodeValue(t, fmt.Sprintf(`{"records": %q}`, folder), listSchema.Schema.Type().TerraformType(t.Context())),
 		},
 		IncludeResource:        true,
-		Limit:                  2,
+		Limit:                  limit,
 		ResourceSchema:         stackSchema.Schema,
 		ResourceIdentitySchema: identitySchema.IdentitySchema,
 	}
 	var stream list.ListResultsStream
 	stackList.List(t.Context(), request, &stream)
-
-	stackNames := []string{}
-	for result := range stream.Results {
-		stackNames = append(stackNames, result.DisplayName)
-		isBroken := result.DisplayName == "broken"
-		if result.Diagnostics.HasError() != isBroken {
-			t.Errorf("expected an error for broken only, got for %s: %v", result.DisplayName, result.Diagnostics)
-		}
-	}
-	if expected := []string{"broken", "shop"}; !slices.Equal(stackNames, expected) {
-		t.Errorf("expected the stacks %q, got %q", expected, stackNames)
-	}
+	return slices.Collect(stream.Results)
 }

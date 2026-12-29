@@ -353,11 +353,11 @@ func TestPlanDestroyOnTargetOfAnotherClient(t *testing.T) {
 	world.currentTarget = orchestratortest.NewFakeTarget(records.TargetID{Kind: "swarm", ID: "other"})
 	world.upFromAnotherClient(t, folder)
 	state := nemoStackResourceModel{
-		lastAppliedTargetID: records.TargetID{Kind: "swarm", ID: "k2x9"},
-		Name:                types.StringValue("shop"),
-		Remote:              types.StringValue("docker://registry.example.com/shop/{{ .Component }}:{{ .Version }}"),
-		Records:             types.StringValue(folder),
-		Target:              &stackTargetModel{Orchestrator: types.StringValue("swarm")},
+		InstalledOn: types.StringValue("swarm k2x9"),
+		Name:        types.StringValue("shop"),
+		Remote:      types.StringValue("docker://registry.example.com/shop/{{ .Component }}:{{ .Version }}"),
+		Records:     types.StringValue(folder),
+		Target:      &stackTargetModel{Orchestrator: types.StringValue("swarm")},
 		Installations: map[string]installationModel{
 			"database": {Version: types.StringValue("16.2.0")},
 			"api":      {Version: types.StringValue("1.4.0")},
@@ -471,7 +471,7 @@ func TestPlanDestroyRefusals(t *testing.T) {
 				Installed:     testCase.installed,
 			}
 			stackResource := nemoStackResource{engine: world.engine, providerData: &nemoProviderData{}}
-			stack := newStack(stackResource.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID)
+			stack := newStack(stackResource.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID())
 			if _, err := world.engine.Up(t.Context(), stack, engine.UpOptions{}); err != nil {
 				t.Fatal(err)
 			}

@@ -3,11 +3,16 @@ package provider
 import (
 	"encoding/json"
 	"maps"
+	"net"
+	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/cnabio/cnab-go/secrets/host"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/sntns/nemo/pkg/manifest"
@@ -161,10 +166,35 @@ func (r *nemoStackResource) expandTarget(model *stackTargetModel) manifest.Targe
 	}
 	// The other hosts do not use TLS, and a docker context has its own files, which
 	// these would replace.
-	if strings.HasPrefix(stackTarget.Host, "tcp://") {
+	host := stackTarget.Host
+	if host == "" && stackTarget.Context == "" && stackTarget.Socket == "" {
+		host = os.Getenv("DOCKER_HOST")
+	}
+	if strings.HasPrefix(host, "tcp://") {
 		stackTarget.TLS = r.providerData.tls
 	}
 	return stackTarget
+}
+
+// warnConnectionWithoutTLS returns a warning if the configuration gives a tcp:// host
+// without TLS. nemo uses the TLS variables of the docker command only with DOCKER_HOST.
+func warnConnectionWithoutTLS(stackTarget manifest.Target) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if !strings.HasPrefix(stackTarget.Host, "tcp://") || stackTarget.TLS != nil {
+		return diags
+	}
+	hostURL, err := url.Parse(stackTarget.Host)
+	isLocal := err == nil && (hostURL.Hostname() == "localhost" || net.ParseIP(hostURL.Hostname()).IsLoopback())
+	if isLocal {
+		return diags // such as the end of an SSH tunnel
+	}
+	diags.AddAttributeWarning(
+		path.Root("target"),
+		"nemo connects to "+stackTarget.Host+" without TLS",
+		"Who is on the network can read the secrets of the installers, and answer in place of this Docker. "+
+			"If it uses TLS, give the files in tls of the provider block: with a host, target.tls, DOCKER_TLS_VERIFY and DOCKER_CERT_PATH are not used.",
+	)
+	return diags
 }
 
 // expandInstaller returns the installer of a stack, with the cluster of the

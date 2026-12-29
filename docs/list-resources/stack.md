@@ -2,12 +2,12 @@
 page_title: "nemo_stack List Resource - nemo"
 subcategory: ""
 description: |-
-  The stacks that are installed and whose records are in a shared location, for terraform query. Each one has its installations, and is ready to import. Who can write the records chooses these bundles: check them before the first apply. A stack whose records are in a Terraform state, or on the computer of a user of the nemo command, is not found.
+  The stacks that are installed and whose records are in a shared location, for terraform query. Each one has its installations, and is ready to import. Who can write the records chooses these bundles: check them before the first plan, which already runs those that can give their status. A stack whose records are in a Terraform state, or on the computer of a user of the nemo command, is not found.
 ---
 
 # nemo_stack (List Resource)
 
-The stacks that are installed and whose records are in a shared location, for `terraform query`. Each one has its installations, and is ready to import. Who can write the records chooses these bundles: check them before the first apply. A stack whose records are in a Terraform state, or on the computer of a user of the `nemo` command, is not found.
+The stacks that are installed and whose records are in a shared location, for `terraform query`. Each one has its installations, and is ready to import. Who can write the records chooses these bundles: check them before the first plan, which already runs those that can give their status. A stack whose records are in a Terraform state, or on the computer of a user of the `nemo` command, is not found.
 
 It needs Terraform 1.14 or later. [Adopting stacks](../guides/adopting-stacks) shows how to use the result.
 

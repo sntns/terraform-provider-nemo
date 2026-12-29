@@ -3,12 +3,12 @@
 page_title: "nemo_bundle Data Source - nemo"
 subcategory: ""
 description: |-
-  The versions of a bundle in a registry: its tags that are whole versions, 1.4.0 or v1.4.0 but not 1.4 nor latest, and the latest that matches a constraint, for an installation's version. The registry is reached as docker reaches it, with the credentials of docker login.
+  The versions of a bundle in a registry, and the latest one that a constraint allows, for the version of an installation. A tag such as 1.4.0 or v1.4.0 is a version. A tag such as 1.4 or latest is not. The provider connects to the registry as the docker command does, with the credentials of docker login.
 ---
 
 # nemo_bundle (Data Source)
 
-The versions of a bundle in a registry: its tags that are whole versions, `1.4.0` or `v1.4.0` but not `1.4` nor `latest`, and the latest that matches a constraint, for an installation's `version`. The registry is reached as `docker` reaches it, with the credentials of `docker login`.
+The versions of a bundle in a registry, and the latest one that a constraint allows, for the `version` of an installation. A tag such as `1.4.0` or `v1.4.0` is a version. A tag such as `1.4` or `latest` is not. The provider connects to the registry as the `docker` command does, with the credentials of `docker login`.
 
 ## Example Usage
 
@@ -35,13 +35,13 @@ resource "nemo_stack" "shop" {
 
 ### Required
 
-- `repository` (String) The bundle's repository, as an installation's `repository`: `ghcr.io/sntns/whoami`.
+- `repository` (String) The repository of the bundle, such as `ghcr.io/shop/api`.
 
 ### Optional
 
-- `version_constraint` (String) The versions to choose from, as Terraform reads a version constraint: `~> 1.4` or `>= 1.2, < 2`. Default: every version but the pre-releases, which only a constraint that names one matches.
+- `version_constraint` (String) The versions to choose from, as a version constraint of Terraform, such as `~> 1.4` or `>= 1.2, < 2`. A pre-release is only allowed by a constraint that names one. Default: every version except the pre-releases.
 
 ### Read-Only
 
-- `version` (String) The latest version that matches the constraint, as its tag spells it.
-- `versions` (List of String) Every version that matches the constraint, from the oldest to the latest, as their tags spell them.
+- `version` (String) The latest version in `versions`.
+- `versions` (List of String) The versions that the constraint allows, written as their tags, the oldest first.

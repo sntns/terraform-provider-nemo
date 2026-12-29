@@ -3,12 +3,12 @@
 page_title: "nemo_stack Data Source - nemo"
 subcategory: ""
 description: |-
-  A stack its target has, deployed by nemo or by Terraform elsewhere: its installations, from their records on the target. Reading it changes nothing.
+  A stack that another configuration or the nemo command installs, as its records describe it. The records must be in a shared location. If the resource of the stack does not set records, they are in the state of its configuration: read the outputs of that configuration instead.
 ---
 
 # nemo_stack (Data Source)
 
-A stack its target has, deployed by nemo or by Terraform elsewhere: its installations, from their records on the target. Reading it changes nothing.
+A stack that another configuration or the `nemo` command installs, as its records describe it. The records must be in a shared location. If the resource of the stack does not set `records`, they are in the state of its configuration: read the outputs of that configuration instead.
 
 ## Example Usage
 
@@ -28,26 +28,25 @@ output "api_version" {
 
 ### Required
 
-- `name` (String) The stack's name.
+- `name` (String) The name of the stack.
+- `records` (String) Where the records of the stack are, as in its resource or in its manifest: a folder, such as `./records`, or `s3://BUCKET/PREFIX`.
 
 ### Optional
 
-- `context` (String) A docker context to reach the target with, instead of `host`.
-- `host` (String) The address of the target's Docker: `tcp://`, `ssh://user@host` or `unix://`. With neither `host` nor `context`, the provider's, with its `tls`; else the environment's.
+- `target` (String) The target to read, if the stack is installed on several, written as in `nemo stack ls`: `swarm:k2x9`.
 
 ### Read-Only
 
-- `installations` (Attributes List) The stack's installations, those uninstalled left out. (see [below for nested schema](#nestedatt--installations))
-- `orchestrator` (String) `swarm` or `compose`, which deployed the stack.
+- `installations` (Attributes Map) The installations that are installed, by name. (see [below for nested schema](#nestedatt--installations))
+- `orchestrator` (String) What deployed the stack on its target: `compose`, `swarm` or `kubernetes`. It is null if nothing is installed there.
+- `outputs` (Map of Map of String, Sensitive) The outputs of each installed bundle, by installation.
 
 <a id="nestedatt--installations"></a>
 ### Nested Schema for `installations`
 
 Read-Only:
 
-- `action` (String) Its last action, such as `install` or `upgrade`.
-- `file` (String) The bundle's `bundle.json`, when it came from one.
-- `name` (String) The installation's name.
-- `repository` (String) The bundle's repository, when it came from a registry.
-- `result` (String) How its last action went, as CNAB says it: `succeeded`, `failed`, `running`…
-- `version` (String) The version of the bundle its last action ran.
+- `digest` (String) The digest of the bundle.
+- `last_run` (String) How the last run of the installation ended, such as `upgrade succeeded`.
+- `repository` (String) The repository of the bundle, or `oci:` and its path if it was read from a disk.
+- `version` (String) The version of the bundle.

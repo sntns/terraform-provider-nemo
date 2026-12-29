@@ -12,6 +12,7 @@ import (
 var (
 	_ resource.ResourceWithConfigure    = (*nemoStackResource)(nil)
 	_ resource.ResourceWithImportState  = (*nemoStackResource)(nil)
+	_ resource.ResourceWithModifyPlan   = (*nemoStackResource)(nil)
 	_ resource.ResourceWithIdentity     = (*nemoStackResource)(nil)
 	_ resource.ResourceWithUpgradeState = (*nemoStackResource)(nil)
 )

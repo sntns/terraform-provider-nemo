@@ -301,6 +301,11 @@ func TestStackDestroyOnAnotherTarget(t *testing.T) {
 				recordsFolder = t.TempDir()
 				configuration = newShopStack(newRecordsAttribute(recordsFolder))
 			}
+			expectedError := regexp.MustCompile(`last apply of shop was on swarm k2x9, and this destroy would`)
+			if usesSharedRecords {
+				// Terraform first plans the configuration, which is refused too.
+				expectedError = regexp.MustCompile("the stack already exists on swarm other|this destroy would")
+			}
 			expectedOperations := []string{"install database", "install api"}
 			testresource.UnitTest(t, testresource.TestCase{
 				ProtoV6ProviderFactories: world.newProviderFactories(),
@@ -318,7 +323,7 @@ func TestStackDestroyOnAnotherTarget(t *testing.T) {
 						},
 						Config:      configuration,
 						Destroy:     true,
-						ExpectError: regexp.MustCompile(`(?s)shop is installed on swarm k2x9, and this destroy would connect to swarm\s+other`),
+						ExpectError: expectedError,
 					},
 					{
 						PreConfig: func() {
@@ -337,6 +342,35 @@ func TestStackDestroyOnAnotherTarget(t *testing.T) {
 				},
 			})
 		})
+	}
+}
+
+// Somebody uninstalled the stack, and the provider block now leads to a Docker
+// where somebody else has the same one: a destroy leaves it.
+func TestPlanDestroyOnTargetOfAnotherClient(t *testing.T) {
+	world := newFakeWorld(t)
+	folder := t.TempDir()
+	world.currentTarget = orchestratortest.NewFakeTarget(records.TargetID{Kind: "swarm", ID: "other"})
+	world.upFromAnotherClient(t, folder)
+	state := nemoStackResourceModel{
+		lastAppliedTargetID: records.TargetID{Kind: "swarm", ID: "k2x9"},
+		Name:                types.StringValue("shop"),
+		Remote:              types.StringValue("docker://registry.example.com/shop/{{ .Component }}:{{ .Version }}"),
+		Records:             types.StringValue(folder),
+		Target:              &stackTargetModel{Orchestrator: types.StringValue("swarm")},
+		Installations: map[string]installationModel{
+			"database": {Version: types.StringValue("16.2.0")},
+			"api":      {Version: types.StringValue("1.4.0")},
+		},
+		Installed: types.MapValueMust(types.StringType, nil),
+	}
+	stackResource := nemoStackResource{engine: world.engine, providerData: &nemoProviderData{}}
+
+	_, _, diags := stackResource.planDestroy(t.Context(), state, false)
+
+	expectedError := "The last apply of shop was on swarm k2x9, and this destroy would connect to swarm other"
+	if len(diags) != 1 || diags[0].Summary() != expectedError {
+		t.Errorf("expected the error %q, got %v", expectedError, diags)
 	}
 }
 
@@ -443,7 +477,7 @@ func TestPlanDestroyRefusals(t *testing.T) {
 			}
 
 			state.Installations = testCase.installations
-			_, _, diags := stackResource.planDestroy(t.Context(), state)
+			_, _, diags := stackResource.planDestroy(t.Context(), state, false)
 			if len(diags) != 1 || diags[0].Summary() != testCase.expectedError {
 				t.Errorf("expected the error %q, got %v", testCase.expectedError, diags)
 			}

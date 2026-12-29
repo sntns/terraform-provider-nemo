@@ -19,9 +19,7 @@ import (
 func (r *nemoStackResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var state nemoStackResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	lastAppliedTargetID, diags := readPrivateTarget(ctx, req.Private)
-	resp.Diagnostics.Append(diags...)
-	state.lastAppliedTargetID = lastAppliedTargetID
+	resp.Diagnostics.Append(readPrivateTargets(ctx, req.Private, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -38,7 +36,7 @@ func (r *nemoStackResource) Delete(ctx context.Context, req resource.DeleteReque
 		applyContext = timeoutContext
 	}
 
-	stack, downPlan, diags := r.planDestroy(applyContext, state)
+	stack, downPlan, diags := r.planDestroy(applyContext, state, state.RemoveVolumesOnDestroy.ValueBool())
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		if errors.Is(applyContext.Err(), context.DeadlineExceeded) {
@@ -70,9 +68,8 @@ func (r *nemoStackResource) Delete(ctx context.Context, req resource.DeleteReque
 	}
 
 	// Save what was done in the state, even after a ^C
-	appliedTargetID := target.ParseIdentity(result.Plan.Target)
-	if !appliedTargetID.IsZero() && (err == nil || stack.TargetID.IsZero()) {
-		stack.TargetID = appliedTargetID
+	if stack.TargetID.IsZero() {
+		stack.TargetID = target.ParseIdentity(result.Plan.Target)
 	}
 	stackRecords, _, err := r.engine.GetRecords(context.WithoutCancel(ctx), stack)
 	if err != nil {
@@ -92,7 +89,7 @@ func (r *nemoStackResource) Delete(ctx context.Context, req resource.DeleteReque
 
 // planDestroy makes the plan of a destroy. It has the warnings of the plan in
 // its diagnostics.
-func (r *nemoStackResource) planDestroy(ctx context.Context, state nemoStackResourceModel) (engine.Stack, *plan.Plan, diag.Diagnostics) {
+func (r *nemoStackResource) planDestroy(ctx context.Context, state nemoStackResourceModel, removesVolumes bool) (engine.Stack, *plan.Plan, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	isImported := state.Installations == nil
 	if isImported {
@@ -107,11 +104,13 @@ func (r *nemoStackResource) planDestroy(ctx context.Context, state nemoStackReso
 	downPlan, err := r.engine.PlanDown(ctx, stack, engine.DownOptions{
 		Events:           newEventCollector(newLogContext()),
 		CallerInputs:     r.providerData.callerInputs,
-		RemoveVolumes:    state.RemoveVolumesOnDestroy.ValueBool(),
+		RemoveVolumes:    removesVolumes,
 		PreviousTargetID: state.lastAppliedTargetID,
 	})
 	if err != nil {
-		return stack, nil, convertError(err)
+		diags.Append(convertError(err)...)
+		diags.Append(r.explainDeadTarget(ctx, stack, state)...)
+		return stack, nil, diags
 	}
 	diags.Append(r.checkDestroyTarget(ctx, stack, downPlan)...)
 	diags.Append(checkUninstallsAreInState(downPlan, state, formatImportID(state))...)
@@ -119,10 +118,30 @@ func (r *nemoStackResource) planDestroy(ctx context.Context, state nemoStackReso
 	return stack, downPlan, diags
 }
 
-// checkDestroyTarget returns an error if the stack is installed on another
-// target than the one of the plan. The host of the provider block may have
-// changed since the last apply, and the same records may have a stack of
-// somebody else on the new target.
+// explainDeadTarget returns an error that says how to forget the stack, if its target does
+// not answer. It is for an operation that failed.
+func (r *nemoStackResource) explainDeadTarget(ctx context.Context, stack engine.Stack, model nemoStackResourceModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	_, err := r.engine.GetTarget(ctx, stack)
+	isStopped := ctx.Err() != nil
+	if err == nil || isStopped {
+		return diags
+	}
+	forgetAdvice := "run terraform state rm nemo_stack.NAME to forget the stack"
+	if model.Records.ValueString() != "" {
+		forgetAdvice = "run terraform state rm nemo_stack.NAME, then terraform import nemo_stack.NAME " + formatImportID(model)
+	}
+	diags.AddError(
+		stack.Manifest.Name+": the target does not answer",
+		fmt.Sprintf("Check its address. The last apply was on %s: only if this one no longer exists, %s. An apply then installs it on the target of the configuration.", stack.TargetID, forgetAdvice),
+	)
+	return diags
+}
+
+// checkDestroyTarget returns an error if the destroy connects to another target
+// than the last apply, and if one of the two has the stack. The host of the
+// provider block may have changed since, and the same records may have the stack
+// of somebody else on the new target.
 func (r *nemoStackResource) checkDestroyTarget(ctx context.Context, stack engine.Stack, downPlan *plan.Plan) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if stack.TargetID.IsZero() || downPlan.Target == "" || downPlan.Target == stack.TargetID.String() {
@@ -132,12 +151,15 @@ func (r *nemoStackResource) checkDestroyTarget(ctx context.Context, stack engine
 	if err != nil {
 		return convertError(err)
 	}
-	if stackRecords == nil || len(stackRecords.ListPresentVersions()) == 0 {
+	isOnLastTarget := len(listInstallationsOnTarget(stackRecords, stack.TargetID)) > 0
+	isOnNewTarget := len(listInstallationsOnTarget(stackRecords, target.ParseIdentity(downPlan.Target))) > 0
+	if !isOnLastTarget && !isOnNewTarget {
 		return diags
 	}
 	diags.AddError(
-		fmt.Sprintf("%s is installed on %s, and this destroy would connect to %s", stack.Manifest.Name, stack.TargetID, downPlan.Target),
-		fmt.Sprintf("Set the host or the context of the provider block to %s, then destroy again. If it no longer exists, run terraform state rm nemo_stack.NAME.", stack.TargetID),
+		fmt.Sprintf("The last apply of %s was on %s, and this destroy would connect to %s", stack.Manifest.Name, stack.TargetID, downPlan.Target),
+		fmt.Sprintf("Set the host or the context back to the Docker that is %s, in the provider block or in target. If it is in target, apply first. Then destroy again. "+
+			"If that Docker no longer exists, run terraform state rm nemo_stack.NAME to forget the stack.", stack.TargetID),
 	)
 	return diags
 }

@@ -71,6 +71,9 @@ func formatRemedy(remedy errdefs.Remedy) string {
 	case errdefs.RemedyBindDependency:
 		return fmt.Sprintf("Set dependencies = { %s = \"INSTALLATION\" } in installations[%q]. If the dependency is provided outside the stack, declare it as an installation with external.", remedy.Dependency, remedy.Installation)
 
+	case errdefs.RemedyCopyBundle:
+		return "To copy the bundle: nemo bundle copy " + quoteForShell(remedy.BundleAddress) + " docker://REGISTRY/REPOSITORY"
+
 	case errdefs.RemedyRestoreInstaller:
 		return fmt.Sprintf("If the bundle no longer exists anywhere, remove by hand the resources with both labels %s=%s and %s=%s, then run terraform state rm nemo_stack.NAME to remove the whole stack from the state.", labels.Stack, remedy.Stack, labels.Installation, remedy.Installation)
 
@@ -144,8 +147,23 @@ func quoteForShell(argument string) string {
 		return argument
 	}
 	if runtime.GOOS == "windows" {
-		// cmd.exe does not know the single quote. It reads two double quotes as one.
-		return `"` + strings.ReplaceAll(argument, `"`, `""`) + `"`
+		return quoteForWindows(argument)
 	}
 	return "'" + strings.ReplaceAll(argument, "'", `'\''`) + "'"
+}
+
+// quoteForWindows quotes an argument for cmd.exe and for PowerShell, since the provider does
+// not know which one the user has.
+func quoteForWindows(argument string) string {
+	// PowerShell runs what is in $(...), even between double quotes. It also reads curly quotes
+	// as straight ones.
+	if !strings.ContainsAny(argument, "$`“”„‘’‚‛") {
+		// cmd.exe does not know the single quote. Both read two double quotes as one.
+		return `"` + strings.ReplaceAll(argument, `"`, `""`) + `"`
+	}
+	// No quote is right for both shells, and cmd.exe would run what follows such a character
+	if strings.ContainsAny(argument, "&|<>^\"‘’‚‛") {
+		return "ARGUMENT"
+	}
+	return "'" + strings.ReplaceAll(argument, "'", "''") + "'"
 }

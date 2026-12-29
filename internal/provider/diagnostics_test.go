@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -135,9 +136,13 @@ func TestConvertErrorAttribute(t *testing.T) {
 }
 
 func TestConvertErrorOfRemainingLock(t *testing.T) {
+	quotedID := "'1; rm -rf ~'"
+	if runtime.GOOS == "windows" {
+		quotedID = `"1; rm -rf ~"`
+	}
 	for lockID, expectedArgument := range map[string]string{
 		"7":           "7",
-		"1; rm -rf ~": "'1; rm -rf ~'",
+		"1; rm -rf ~": quotedID,
 	} {
 		lockError := fmt.Errorf("locking: %w", &records.LockError{
 			Stack:           "shop",
@@ -155,12 +160,20 @@ func TestConvertErrorOfRemainingLock(t *testing.T) {
 }
 
 func TestFormatImportID(t *testing.T) {
-	for recordsLocation, expected := range map[string]string{
+	expectedIDs := map[string]string{
 		"":                 "shop",
 		"./records":        "shop,./records",
 		"/Volumes/my disk": "'shop,/Volumes/my disk'",
 		"it's; id":         `'shop,it'\''s; id'`,
-	} {
+	}
+	if runtime.GOOS == "windows" {
+		expectedIDs = map[string]string{
+			`D:\records`:  `shop,D:\records`,
+			`D:\my disk`:  `"shop,D:\my disk"`,
+			`say "hello"`: `"shop,say ""hello"""`,
+		}
+	}
+	for recordsLocation, expected := range expectedIDs {
 		importID := formatImportID(nemoStackResourceModel{
 			Name:    types.StringValue("shop"),
 			Records: types.StringValue(recordsLocation),

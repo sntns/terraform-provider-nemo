@@ -1,4 +1,4 @@
 import {
   to = nemo_stack.shop
-  id = "tcp://10.1.0.10:2376/shop"
+  id = "shop,s3://shop-deployments/records?region=eu-west-1"
 }

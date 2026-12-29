@@ -13,20 +13,27 @@ The versions of a bundle in a registry, and the latest one that a constraint all
 ## Example Usage
 
 ```terraform
-# The latest 1.x of the api bundle, deployed at each apply that finds a newer one.
+# The latest version of the bundle api from 1.4, and before 2. A plan that finds a newer one
+# upgrades the stack.
 data "nemo_bundle" "api" {
   repository         = "registry.example.com/shop/api"
   version_constraint = "~> 1.4"
 }
 
 resource "nemo_stack" "shop" {
-  name   = "shop"
-  remote = "docker://registry.example.com/shop/{{ .Component }}:{{ .Version }}"
-  target = { orchestrator = "swarm", host = "ssh://deploy@prod-1.example.com" }
+  name = "shop"
 
-  installations = [
-    { name = "api", version = data.nemo_bundle.api.version },
-  ]
+  target = {
+    orchestrator = "swarm"
+    host         = "ssh://deploy@prod-1.example.com"
+  }
+
+  installations = {
+    api = {
+      repository = data.nemo_bundle.api.repository
+      version    = data.nemo_bundle.api.version
+    }
+  }
 }
 ```
 

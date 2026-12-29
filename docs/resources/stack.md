@@ -16,88 +16,137 @@ A stack: CNAB bundles that are installed together on one target, in the order of
 resource "nemo_stack" "shop" {
   name   = "shop"
   remote = "docker://registry.example.com/shop/{{ .Component }}:{{ .Version }}"
-  target = { orchestrator = "swarm", host = "ssh://deploy@prod-1.example.com" }
 
-  installations = [
-    { name = "api", version = "1.4.0" },
-    { name = "frontend", version = "1.4.0" },
-  ]
+  target = {
+    orchestrator = "swarm"
+    host         = "ssh://deploy@prod-1.example.com"
+  }
+
+  installations = {
+    api = {
+      version = "1.4.0"
+    }
+    frontend = {
+      version = "1.4.0"
+    }
+  }
 }
 ```
 
-Every setting of a stack, with a write-only secret, TLS to the target and a volume type on NFS:
+A stack with records in a bucket, volumes on NFS, a secret that Terraform does not store, and the subnet of its network:
 
 ```terraform
-# A secret that neither the plan nor the state keeps: an ephemeral value, given by value_wo.
+# An ephemeral value: Terraform keeps it neither in the plan nor in the state.
 variable "database_password" {
   type      = string
   ephemeral = true
 }
 
 resource "nemo_stack" "shop" {
-  name   = "shop"
-  remote = "docker://registry.example.com/shop/{{ .Component }}:{{ .Version }}"
+  name    = "shop"
+  remote  = "docker://registry.example.com/shop/{{ .Component }}:{{ .Version }}"
+  records = "s3://shop-deployments/records?region=eu-west-1"
 
   target = {
     orchestrator = "swarm"
-    host         = "tcp://10.1.0.10:2376"
-    tls = {
-      ca   = { path = "certs/ca.pem" }
-      cert = { path = "certs/cert.pem" }
-      key  = { env = "DOCKER_KEY" }
-    }
+    host         = "ssh://deploy@prod-1.example.com"
+
+    # How this target creates the volumes of the type "data": each one is a folder on NFS.
     volumes = {
       data = {
-        driver  = "local"
-        options = { type = "nfs", o = "addr=10.0.0.20,rw,nfsvers=4{{AppendJoin .Options \",\"}}", device = ":/exports/{{.Stack}}/{{.Name}}" }
+        driver = "local"
+        options = {
+          type   = "nfs"
+          o      = "addr=10.0.0.20,rw,nfsvers=4"
+          device = ":/exports/{{.Stack}}/{{.Name}}"
+        }
         provision = {
           directory = "{{.Stack}}/{{.Name}}"
-          volume    = { driver = "local", options = { type = "nfs", o = "addr=10.0.0.20,rw,nfsvers=4", device = ":/exports" } }
+          volume = {
+            driver = "local"
+            options = {
+              type   = "nfs"
+              o      = "addr=10.0.0.20,rw,nfsvers=4"
+              device = ":/exports"
+            }
+          }
         }
       }
     }
   }
 
+  # For every bundle that declares them
   parameters = {
     domain    = "shop.example.com"
     log-level = "info"
   }
-
   credentials = {
-    tls-certificate = { path = "certs/shop.pem" }
-    tls-key         = { env = "SHOP_TLS_KEY" }
+    tls-certificate = {
+      path = "certs/shop.pem"
+    }
+    tls-key = {
+      env = "SHOP_TLS_KEY"
+    }
   }
 
-  installations = [
-    {
-      name    = "database"
+  installations = {
+    database = {
       version = "2.1.0"
       credentials = {
-        # Bump value_wo_version to give a new password: Terraform can't compare a write-only value.
-        database-password = { value_wo = var.database_password, value_wo_version = "1" }
+        database-password = {
+          value_wo = var.database_password
+        }
       }
-    },
-    {
-      name       = "api"
-      version    = "1.4.0"
-      parameters = { log-level = "debug" }
-    },
-    { name = "frontend", version = "1.4.0" },
-  ]
+    }
+    api = {
+      version = "1.4.0"
+      parameters = {
+        log-level = "debug"
+      }
+    }
+    frontend = {
+      version  = "1.4.0"
+      override = file("frontend.override.yaml")
+    }
+  }
 
-  # nemo bounds each action by nemo-timeout, 5m unless parameters give another: this bounds a whole apply.
+  networks = {
+    default = {
+      ipam = {
+        config = [
+          {
+            subnet = "10.20.0.0/20"
+          },
+        ]
+      }
+    }
+  }
+
   timeouts = {
     create = "30m"
     update = "30m"
   }
 }
 
-# For nemo, from where it reaches the target: nemo stack import manifest.yaml
-output "manifest" {
-  value     = nemo_stack.shop.manifest
+output "database_url" {
+  value     = nemo_stack.shop.outputs["database"]["url"]
   sensitive = true
 }
 ```
+
+## What a plan shows
+
+- `installations.NAME.last_run` is known after apply for each installation that the apply runs. The others do not change.
+- `installed` has the versions, before and after.
+- If no attribute shows why an installation is upgraded, such as a secret that changed, a warning says it. Another warning says which networks and volumes are created again or removed.
+
+The plan connects to the Docker and to the registry. It refuses what the apply would refuse, before anything changes. If a value is only known during the apply, such as the address of a machine that the same apply creates, nemo makes its own plan then, and a warning says it.
+
+## If an apply fails
+
+The state keeps what was done. Correct the problem and apply again: nemo continues from there.
+
+If the first apply of a stack fails, Terraform marks the resource as tainted: the next apply uninstalls what was installed, without its volumes, and installs the whole stack again. To continue from what is installed instead, run `terraform untaint nemo_stack.NAME`, then apply.
 
 <!-- schema generated by tfplugindocs -->
 ## Schema
@@ -336,23 +385,16 @@ Optional:
 
 ## Import
 
-A stack nemo deployed is imported by its name, on the environment's Docker, or by the address of its Docker and its name. It takes the address it reached as its target's, the rest of its target and its installer from the records on the target, and its installations' names and versions. Whoever reaches the target can write these records: an import takes from them no TLS of the address nor kubeconfig, which would be read where Terraform runs, and no bundle nor override, which nemo would load there and give the stack's credentials. The configuration gives them, and the first plan after an import shows them.
-
-In Terraform v1.5.0 and later, and in OpenTofu, with an [`import` block](https://developer.hashicorp.com/terraform/language/import):
+The ID is the name of the stack, a comma, and the location of its records. If you only give the name, nemo cannot read what is installed: the next apply runs every installer again. See [Adopting stacks](../guides/adopting-stacks).
 
 ```terraform
 import {
   to = nemo_stack.shop
-  id = "tcp://10.1.0.10:2376/shop"
+  id = "shop,s3://shop-deployments/records?region=eu-west-1"
 }
 ```
 
-With the `import` command:
-
 ```shell
-# A stack nemo deployed, on the environment's Docker (DOCKER_HOST, the current docker context)
-terraform import nemo_stack.shop shop
-
-# On another Docker: its address, then the stack's name
-terraform import nemo_stack.shop tcp://10.1.0.10:2376/shop
+# The name of the stack, then the location of its records
+terraform import nemo_stack.shop 'shop,s3://shop-deployments/records?region=eu-west-1'
 ```

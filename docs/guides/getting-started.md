@@ -2,116 +2,114 @@
 page_title: "Getting started"
 subcategory: "Guides"
 description: |-
-  From a compose file to a stack deployed on your Docker, upgraded, then destroyed.
+  Build a bundle from a compose file, deploy it on your Docker, change it, and remove it.
 ---
 
 # Getting started
 
-This guide builds a bundle from a compose file, deploys it with Terraform or OpenTofu on the Docker of your machine, upgrades it, and destroys it. It takes about five minutes.
+This guide builds a bundle from a compose file, and deploys it on the Docker of your machine.
 
 You need:
 
-- Docker running locally: Docker Desktop or Docker Engine.
-- Terraform or OpenTofu: the commands below are Terraform's, `tofu` takes the same.
-- [nemo](https://github.com/sntns/nemo#install), to build the bundle: `brew install sntns/tap/nemo`. Deploying needs no nemo: the provider embeds it.
+- a running Docker;
+- Terraform or OpenTofu. With OpenTofu, write `tofu` instead of `terraform`;
+- [nemo](https://github.com/sntns/nemo#install) to build the bundle: `brew install sntns/tap/nemo`.
 
-## 1. Make a bundle
+## 1. Build a bundle
 
-A bundle is a compose file with an `x-nemo-bundle` block. In an empty directory, write `compose.yaml`:
+In an empty folder, write `compose.yaml`:
 
 ```yaml
 x-nemo-bundle:
-  name: hello
-  version: 0.1.0
+  name: web
+  version: 1.0.0
 
 services:
-  web:
+  whoami:
     image: traefik/whoami:v1.10
-    ports: ["8080:80"]
+    environment:
+      WHOAMI_NAME: ${NAME:-first}
+    ports:
+      - "8080:80"
 ```
 
-Build it into a `bundle.json`:
+Then build it:
 
 ```shell
 nemo bundle build -f compose.yaml --image traefik/whoami:v1.10=docker://traefik/whoami:v1.10
 ```
 
-`--image` says where the image comes from: nemo reads its digest, and the bundle always deploys exactly that image.
+This writes `bundle.json`. `--image` says where to read the image: the bundle keeps its digest, so it always runs this exact image. The variable `NAME` becomes the parameter `name` of the bundle.
 
 ## 2. Deploy it
 
-Next to it, write `main.tf`:
+In the same folder, write `main.tf`:
 
 ```terraform
 terraform {
   required_providers {
     nemo = {
-      source = "sntns/nemo"
+      source  = "sntns/nemo"
+      version = "~> 0.8.0"
     }
   }
 }
 
 resource "nemo_stack" "hello" {
-  name   = "hello"
-  target = { orchestrator = "compose" }
+  name = "hello"
 
-  installations = [
-    { name = "hello", file = "${path.module}/bundle.json" },
-  ]
-}
+  target = {
+    orchestrator = "compose"
+  }
 
-output "manifest" {
-  value     = nemo_stack.hello.manifest
-  sensitive = true
+  installations = {
+    web = {
+      file = "bundle.json"
+    }
+  }
 }
 ```
 
-With neither `host` nor `context`, the target is the Docker of the environment: `DOCKER_HOST`, the current docker context, or the local socket. Deploy:
+There is no address, so nemo uses the Docker that the `docker` command uses.
 
 ```shell
 terraform init
 terraform apply
+curl localhost:8080
 ```
 
-```console
-$ curl -s localhost:8080 | head -1
-Hostname: 5e0f9a3c4b1d
+The answer starts with `Name: first`.
+
+## 3. Change it
+
+Give the bundle a parameter:
+
+```terraform
+    web = {
+      file = "bundle.json"
+      parameters = {
+        name = "second"
+      }
+    }
 ```
-
-## 3. Upgrade it
-
-Rebuild the bundle with another version: the provider follows the content of `bundle.json`, so the next plan shows the change.
 
 ```shell
-nemo bundle build -f compose.yaml --version 0.2.0 --image traefik/whoami:v1.10=docker://traefik/whoami:v1.10
 terraform apply
+curl localhost:8080
 ```
 
-The apply upgrades the installation in place. Removing an installation from `installations` uninstalls it; adding one installs it, after the bundles it depends on.
+The plan shows the new parameter, and `last_run` as known after apply because `web` is upgraded. The answer now starts with `Name: second`. If you build the bundle again, the next plan sees it too. If you remove an installation from `installations`, the next apply uninstalls it.
 
-## 4. See it with nemo
-
-The stack's records are kept on its target. The `manifest` output gives them to nemo, from this machine or any other that reaches the target:
-
-```shell
-terraform output -raw manifest > hello.yaml
-nemo stack import hello.yaml
-nemo status
-nemo logs hello
-```
-
-nemo reads the stack, and refuses to change it without `--force`: Terraform manages it, and its next apply undoes what `--force` did.
-
-## 5. Destroy it
+## 4. Remove it
 
 ```shell
 terraform destroy
 ```
 
-The volumes of the bundles are kept for a next install, unless the stack sets `purge_on_destroy = true`.
+If a bundle has volumes, they stay with their data. [Moving and removing stacks](moving-stacks) says how to remove them too.
 
 ## Next
 
-- Publish bundles to a registry with `nemo bundle build -o docker://ghcr.io/you/hello`, and give the installations a `version` and the stack a `remote`, as in the [`nemo_stack` example](../resources/stack#example-usage).
-- Deploy to a remote Docker with `target.host`: `ssh://user@host`, or `tcp://` with [`target.tls`](../resources/stack#nested-schema-for-targettls).
+- Deploy on another machine: give `target` a `host`, such as `ssh://deploy@server.example.com`.
+- To push the bundle to a registry, add `-o docker://registry.example.com/shop/web` to the build command. Then give `repository` and `version` instead of `file`.
 - Give the bundles their [secrets](secrets).

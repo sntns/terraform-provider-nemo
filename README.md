@@ -6,45 +6,65 @@
 [![Release](https://github.com/sntns/terraform-provider-nemo/actions/workflows/release.yml/badge.svg)](https://github.com/sntns/terraform-provider-nemo/actions/workflows/release.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-Deploys applications made of containers on any Docker host from Terraform or OpenTofu, with [nemo](https://github.com/sntns/nemo): Compose on one machine, Swarm on many, without Kubernetes. A `nemo_stack` is the manifest nemo reads, its target, its parameters, its credentials and its installations, each a versioned bundle of a compose file.
+Deploys applications made of containers with [nemo](https://github.com/sntns/nemo), from Terraform or OpenTofu: with Compose on one machine, Swarm on many, or Kubernetes. The resource `nemo_stack` is a list of bundles to deploy together. A bundle is a package of a compose file, with a version.
 
 ```hcl
 terraform {
   required_providers {
-    nemo = { source = "sntns/nemo" }
+    nemo = {
+      source  = "sntns/nemo"
+      version = "~> 0.8.0"
+    }
   }
 }
 
 resource "nemo_stack" "shop" {
   name   = "shop"
   remote = "docker://registry.example.com/shop/{{ .Component }}:{{ .Version }}"
-  target = { orchestrator = "swarm", host = "ssh://deploy@prod-1.example.com" }
-  installations = [
-    { name = "api", version = "1.4.0" },
-    { name = "frontend", version = "1.4.0" },
-  ]
+
+  target = {
+    orchestrator = "swarm"
+    host         = "ssh://deploy@prod-1.example.com"
+  }
+
+  installations = {
+    api = {
+      version = "1.4.0"
+    }
+    frontend = {
+      version = "1.4.0"
+    }
+  }
 }
 ```
 
-The stack keeps the records of its installations on its target: from any machine that imported its `manifest` output, `nemo status`, `nemo logs` and `nemo installation runs` read it. nemo writes it only with `--force`, which the next apply undoes.
+The plan says which bundles are installed, upgraded and uninstalled. The machine where Terraform runs needs no Docker, and no `nemo` command.
 
-A swarm to deploy on can itself come from Terraform: [`sntns/swarm`](https://github.com/sntns/terraform-provider-swarm) inits a cluster and keeps its nodes.
+Terraform can also create the Swarm, with the provider [`sntns/swarm`](https://github.com/sntns/terraform-provider-swarm).
 
 ## Documentation
 
-On the [Terraform Registry](https://registry.terraform.io/providers/sntns/nemo/latest/docs) and the [OpenTofu Registry](https://search.opentofu.org/provider/sntns/nemo/latest):
+It is on the [Terraform Registry](https://registry.terraform.io/providers/sntns/nemo/latest/docs) and on the [OpenTofu Registry](https://search.opentofu.org/provider/sntns/nemo/latest).
 
-- [Getting started](docs/guides/getting-started.md): from a compose file to a stack deployed on your Docker.
-- [Secrets](docs/guides/secrets.md): credentials from a file, the environment, a command, or write-only.
-- [Swarm with several managers](docs/guides/swarm-records.md): the stack's records on a shared storage.
-- [Adopting stacks](docs/guides/adopting-stacks.md): `terraform query` and import.
-- [`nemo_stack`](docs/resources/stack.md): every setting of a stack.
+- [Getting started](docs/guides/getting-started.md)
+- [Secrets](docs/guides/secrets.md)
+- [Sharing the records](docs/guides/sharing-records.md)
+- [Moving and removing stacks](docs/guides/moving-stacks.md)
+- [Adopting stacks](docs/guides/adopting-stacks.md)
+- [Upgrading to version 0.8](docs/guides/upgrading-to-0.8.md)
+- The resource [`nemo_stack`](docs/resources/stack.md)
 
 ## Development
 
-The docs are generated from the schema and [templates](templates) with `go generate ./...`; the examples are in [examples](examples).
+| Command | What it does |
+|---|---|
+| `make test` | Runs the unit tests. They need `terraform`, and no Docker. |
+| `make testacc` | Runs the acceptance tests. They start their own Dockers, in containers of the Docker of your machine. |
+| `make lint` | Runs golangci-lint. |
+| `make generate` | Writes `docs` again, from the attributes, `templates` and `examples`. |
+| `make testdata` | Builds the bundle of the acceptance tests again, with your `nemo`. |
 
-`make test` runs the unit tests, and `make testacc` the acceptance tests, which deploy a stack on the environment's Docker with Compose. They run with OpenTofu with `TF_ACC_TERRAFORM_PATH=$(which tofu) TF_ACC_PROVIDER_HOST=registry.opentofu.org`.
+To run the tests with OpenTofu, set `TF_ACC_TERRAFORM_PATH=$(which tofu)` and `TF_ACC_PROVIDER_HOST=registry.opentofu.org`.
 
 ## Maintainers
 

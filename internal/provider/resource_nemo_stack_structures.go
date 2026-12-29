@@ -1,330 +1,310 @@
 package provider
 
 import (
-	"cmp"
-	"context"
+	"encoding/json"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/cnabio/cnab-go/secrets/host"
-	"github.com/cnabio/cnab-go/valuesource"
-	"github.com/hashicorp/terraform-plugin-framework/attr"
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	"github.com/sntns/nemo/pkg/cnab"
-	"github.com/sntns/nemo/pkg/credentials"
-	"github.com/sntns/nemo/pkg/stack"
-	"github.com/sntns/nemo/pkg/storage"
+	"github.com/sntns/nemo/pkg/manifest"
 	"github.com/sntns/nemo/pkg/target"
 )
 
-// expandStack is the stack as nemo reads it, its records on its target, and
-// its paths absolute from where Terraform runs, as nemo makes a manifest's
-// from its directory.
-func expandStack(ctx context.Context, model nemoStackResourceModel, diags *diag.Diagnostics) stack.Stack {
-	directory, err := os.Getwd()
-	if err != nil {
-		diags.AddError("nemo stack paths failed", err.Error())
+// kubernetesName is the name of the orchestrator and of the driver that have
+// settings.
+const kubernetesName = "kubernetes"
+
+// expandConfiguration returns the manifest of a configuration, with its
+// write-only values. It does not set Records.
+func (r *nemoStackResource) expandConfiguration(configuration nemoStackResourceModel) *manifest.Manifest {
+	stackManifest := &manifest.Manifest{
+		SchemaVersion: manifest.SchemaVersion,
+		File:          "the configuration",
+		Name:          configuration.Name.ValueString(),
+		Remote:        configuration.Remote.ValueString(),
+		Target:        r.expandTarget(configuration.Target),
+		Installer:     r.expandInstaller(configuration.Installer),
+		Parameters:    expandParameters(configuration.Parameters, configuration.ParametersWO, configuration.ParametersWOVersion),
+		Credentials:   expandCredentials(configuration.Credentials),
 	}
-	manifest := stack.Stack{
-		Name:        model.Name.ValueString(),
-		Target:      expandTarget(ctx, model.Target, directory, diags),
-		Installer:   expandInstaller(model.Installer),
-		Remote:      model.Remote.ValueString(),
-		Records:     stack.RecordsTarget,
-		Parameters:  expandStrings(ctx, model.Parameters, diags),
-		Credentials: expandCredentials(model.Credentials, directory),
-	}
-	if layout, ok := strings.CutPrefix(manifest.Remote, "oci:"); ok {
-		manifest.Remote = "oci:" + absolute(layout, directory)
-	}
-	for _, installation := range model.Installations {
-		if installation.External != nil {
-			outputs := map[string]valuesource.Source{}
-			for name, source := range installation.External.Outputs {
-				if read := expandSource(&source, directory); read != nil {
-					outputs[name] = *read
+
+	for _, name := range slices.Sorted(maps.Keys(configuration.Installations)) {
+		model := configuration.Installations[name]
+		installation := manifest.Installation{
+			Name: name,
+			Bundle: manifest.BundleRef{
+				Version:    model.Version.ValueString(),
+				Repository: model.Repository.ValueString(),
+				File:       model.File.ValueString(),
+				Digest:     model.Digest.ValueString(),
+			},
+			Parameters:   expandParameters(model.Parameters, model.ParametersWO, model.ParametersWOVersion),
+			Credentials:  expandCredentials(model.Credentials),
+			Dependencies: expandTexts(model.Dependencies),
+			Override:     model.Override.ValueString(),
+		}
+		if model.External == nil {
+			installation.Sensitive = slices.Concat(
+				slices.Sorted(maps.Keys(expandTexts(model.ParametersWO))),
+				slices.Sorted(maps.Keys(expandTexts(configuration.ParametersWO))),
+			)
+		} else {
+			installation.External = &manifest.External{
+				Repository: model.External.Repository.ValueString(),
+				Outputs:    map[string]manifest.Source{},
+			}
+			for outputName, output := range model.External.Outputs {
+				source := expandSource(output)
+				if source != nil {
+					installation.External.Outputs[outputName] = *source
 				}
 			}
-			manifest.Installations = append(manifest.Installations, storage.InstallationSpec{
-				Name:        installation.Name.ValueString(),
-				Stack:       manifest.Name,
-				Bundle:      storage.BundleReference{Repository: installation.Repository.ValueString(), Version: installation.Version.ValueString(), File: installation.File.ValueString()},
-				Parameters:  expandStrings(ctx, installation.Parameters, diags),
-				Credentials: expandCredentials(installation.Credentials, directory),
-				Override:    installation.Override.ValueString(),
-				External:    &storage.External{Outputs: outputs},
-			})
-			continue
 		}
-		file := installation.File.ValueString()
-		if file != "" {
-			file = absolute(file, directory)
-		}
-		manifest.Installations = append(manifest.Installations, storage.InstallationSpec{
-			Name:  installation.Name.ValueString(),
-			Stack: manifest.Name,
-			Bundle: storage.BundleReference{
-				Repository: installation.Repository.ValueString(),
-				Version:    installation.Version.ValueString(),
-				File:       file,
+		stackManifest.Installations = append(stackManifest.Installations, installation)
+	}
+	return stackManifest
+}
+
+// expandState returns the manifest of a state, for an operation that has no
+// configuration, such as a destroy. A state has no write-only values.
+//
+// It leaves out the sources of the state, such as { path = "FILE" }. Otherwise,
+// somebody who can write the state could choose what is read on the machine
+// that runs the destroy. So the credentials only come from the provider block.
+func (r *nemoStackResource) expandState(state nemoStackResourceModel) *manifest.Manifest {
+	stackManifest := &manifest.Manifest{
+		SchemaVersion: manifest.SchemaVersion,
+		File:          "the configuration",
+		Name:          state.Name.ValueString(),
+		Remote:        state.Remote.ValueString(),
+		Target:        r.expandTarget(state.Target),
+		Installer:     r.expandInstaller(state.Installer),
+		Parameters:    expandParameters(state.Parameters, nil, types.StringNull()),
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(state.Installations)) {
+		model := state.Installations[name]
+		installation := manifest.Installation{
+			Name: name,
+			Bundle: manifest.BundleRef{
+				Version:    model.Version.ValueString(),
+				Repository: model.Repository.ValueString(),
+				File:       model.File.ValueString(),
+				Digest:     model.Digest.ValueString(),
 			},
-			Parameters:  expandStrings(ctx, installation.Parameters, diags),
-			Credentials: expandCredentials(installation.Credentials, directory),
-			Override:    installation.Override.ValueString(),
-		})
+			Parameters:   expandParameters(model.Parameters, nil, types.StringNull()),
+			Dependencies: expandTexts(model.Dependencies),
+			Override:     model.Override.ValueString(),
+		}
+		if model.External != nil {
+			installation.External = &manifest.External{
+				Repository: model.External.Repository.ValueString(),
+				Outputs:    map[string]manifest.Source{},
+			}
+			for outputName, output := range model.External.Outputs {
+				source := expandSource(output)
+				if source != nil && source.Key == host.SourceValue {
+					installation.External.Outputs[outputName] = *source
+				}
+			}
+		}
+		stackManifest.Installations = append(stackManifest.Installations, installation)
 	}
-	return manifest
+	return stackManifest
 }
 
-func absolute(path, directory string) string {
-	if filepath.IsAbs(path) {
-		return path
-	}
-	return filepath.Join(directory, path)
-}
-
-func expandTarget(ctx context.Context, model *nemoStackTargetModel, directory string, diags *diag.Diagnostics) target.Target {
+// expandTarget returns the target of a stack, with what it does not set and
+// that the provider block gives: a Docker, or a cluster. A stack without a
+// target also gets the Docker, because its installers run there.
+func (r *nemoStackResource) expandTarget(model *stackTargetModel) manifest.Target {
 	if model == nil {
-		return target.Target{}
+		model = &stackTargetModel{}
 	}
-	given := target.Target{
+	stackTarget := manifest.Target{
 		Orchestrator: model.Orchestrator.ValueString(),
-		Configuration: target.Configuration{
-			Host:    model.Host.ValueString(),
-			Context: model.Context.ValueString(),
-			Images:  model.Images.ValueString(),
-		},
+		Host:         model.Host.ValueString(),
+		Context:      model.Context.ValueString(),
+		Socket:       model.Socket.ValueString(),
+		Images:       model.Images.ValueString(),
+		Volumes:      expandVolumeTypes(model.Volumes),
 	}
-	if tls := model.TLS; tls != nil {
-		given.TLS = &target.TLS{CA: expandSource(tls.CA.source(), directory), Cert: expandSource(tls.Cert.source(), directory), Key: expandSource(tls.Key.source(), directory)}
-	}
-	for name, volume := range model.Volumes {
-		if given.Volumes == nil {
-			given.Volumes = map[string]target.VolumeType{}
+
+	// Pass the block of the stack even if the orchestrator is another one: nemo
+	// then returns an error that says so.
+	if stackTarget.Orchestrator == kubernetesName || model.Kubernetes != nil {
+		var settings kubernetesSettings
+		if r.providerData.targetKubernetes != nil {
+			settings.Kubeconfig = expandProviderSource(r.providerData.targetKubernetes.Kubeconfig)
+			settings.Context = r.providerData.targetKubernetes.Context.ValueString()
 		}
-		volumeType := target.VolumeType{VolumeDriver: expandVolumeDriver(ctx, nemoStackVolumeDriverModel{Driver: volume.Driver, Options: volume.Options}, diags)}
-		if provision := volume.Provision; provision != nil {
-			volumeType.Provision = &target.VolumeProvision{Directory: provision.Directory.ValueString(), Volume: expandVolumeDriver(ctx, provision.Volume, diags)}
+		if model.Kubernetes != nil && !model.Kubernetes.Context.IsNull() {
+			settings.Context = model.Kubernetes.Context.ValueString()
 		}
-		given.Volumes[name] = volumeType
+		stackTarget.Settings = settings.encode()
 	}
-	return given
+
+	isCluster := stackTarget.Orchestrator != "" && !r.engine.IsDockerTarget(stackTarget)
+	if isCluster {
+		return stackTarget
+	}
+	if model.Host.IsNull() && model.Context.IsNull() {
+		stackTarget.Host = r.providerData.host.ValueString()
+		stackTarget.Context = r.providerData.context.ValueString()
+	}
+	// The other hosts do not use TLS, and a docker context has its own files, which
+	// these would replace.
+	if strings.HasPrefix(stackTarget.Host, "tcp://") {
+		stackTarget.TLS = r.providerData.tls
+	}
+	return stackTarget
 }
 
-func expandVolumeDriver(ctx context.Context, model nemoStackVolumeDriverModel, diags *diag.Diagnostics) target.VolumeDriver {
-	return target.VolumeDriver{Driver: model.Driver.ValueString(), Options: expandStrings(ctx, model.Options, diags)}
-}
-
-func expandInstaller(model *nemoStackInstallerModel) target.Installer {
+// expandInstaller returns the installer of a stack, with the cluster of the
+// provider block if the stack does not set one.
+func (r *nemoStackResource) expandInstaller(model *stackInstallerModel) manifest.Installer {
 	if model == nil {
-		return target.Installer{}
+		return manifest.Installer{}
 	}
-	installer := target.Installer{Driver: model.Driver.ValueString()}
-	if kubernetes := model.Kubernetes; kubernetes != nil {
-		installer.Kubernetes = &target.Kubernetes{Namespace: kubernetes.Namespace.ValueString(), Kubeconfig: kubernetes.Kubeconfig.ValueString()}
+	installer := manifest.Installer{
+		Driver: model.Driver.ValueString(),
+	}
+	installer.Deadline, _ = time.ParseDuration(model.Deadline.ValueString()) //nolint:errcheck // validated, and 0 when none is given
+
+	// Pass the block of the stack even if the driver is another one: nemo then
+	// returns an error that says so.
+	if installer.Driver == kubernetesName || model.Kubernetes != nil {
+		var settings kubernetesSettings
+		if r.providerData.installerKubernetes != nil {
+			settings.Kubeconfig = expandProviderSource(r.providerData.installerKubernetes.Kubeconfig)
+			settings.Context = r.providerData.installerKubernetes.Context.ValueString()
+		}
+		if model.Kubernetes != nil {
+			settings.Namespace = model.Kubernetes.Namespace.ValueString()
+			settings.TTL = model.Kubernetes.TTL.ValueString()
+			settings.GracePeriod = model.Kubernetes.GracePeriod.ValueString()
+			settings.GillImage = model.Kubernetes.GillImage.ValueString()
+			if !model.Kubernetes.Context.IsNull() {
+				settings.Context = model.Kubernetes.Context.ValueString()
+			}
+		}
+		installer.Settings = settings.encode()
 	}
 	return installer
 }
 
-// expandSource is the one source the validator lets the model give, a path
-// made absolute from directory. A source without any is write-only: its
-// value is known while Terraform applies the configuration alone, as nemo's
-// records keep it otherwise.
-func expandSource(model *nemoStackSourceModel, directory string) *valuesource.Source {
-	if model == nil {
-		return nil
-	}
-	sources := []struct {
-		key   string
-		value types.String
-	}{{host.SourcePath, model.Path}, {host.SourceEnv, model.Env}, {host.SourceCommand, model.Command}, {host.SourceValue, model.Value}, {host.SourceValue, model.ValueWO}}
-	for _, given := range sources {
-		if !given.value.IsNull() {
-			source := credentials.Absolute(valuesource.Strategy{Source: valuesource.Source{Key: given.key, Value: given.value.ValueString()}}, directory).Source
-			return &source
-		}
-	}
-	return &valuesource.Source{Key: host.SourceValue, Value: credentials.Redacted}
+// kubernetesSettings is the block kubernetes of a manifest, in target and in
+// installer. A target only has the first two fields.
+type kubernetesSettings struct {
+	Kubeconfig  *manifest.Source `json:"kubeconfig,omitempty"`
+	Context     string           `json:"context,omitempty"`
+	Namespace   string           `json:"namespace,omitempty"`
+	TTL         string           `json:"ttl,omitempty"`
+	GracePeriod string           `json:"gracePeriod,omitempty"`
+	GillImage   string           `json:"gillImage,omitempty"`
 }
 
-// copyWriteOnly gives the plan the write-only values of the configuration,
-// which the plan holds as null.
-func copyWriteOnly(plan *nemoStackResourceModel, config nemoStackResourceModel) {
-	copySources := func(planned, configured map[string]nemoStackSourceModel) {
-		for name, source := range planned {
-			source.ValueWO = configured[name].ValueWO
-			planned[name] = source
-		}
+func (s kubernetesSettings) encode() map[string]json.RawMessage {
+	document, _ := json.Marshal(s) //nolint:errcheck // texts are always valid JSON
+	return map[string]json.RawMessage{kubernetesName: document}
+}
+
+func expandVolumeTypes(models map[string]volumeTypeModel) map[string]target.VolumeType {
+	if len(models) == 0 {
+		return nil
 	}
-	copySources(plan.Credentials, config.Credentials)
-	for i := range plan.Installations {
-		if i < len(config.Installations) {
-			copySources(plan.Installations[i].Credentials, config.Installations[i].Credentials)
-			if planned, configured := plan.Installations[i].External, config.Installations[i].External; planned != nil && configured != nil {
-				copySources(planned.Outputs, configured.Outputs)
+	volumeTypes := map[string]target.VolumeType{}
+	for name, model := range models {
+		volumeType := target.VolumeType{
+			VolumeDriver: target.VolumeDriver{
+				Driver:  model.Driver.ValueString(),
+				Options: expandTexts(model.Options),
+			},
+		}
+		if model.Provision != nil {
+			volumeType.Provision = &target.VolumeProvision{
+				Directory: model.Provision.Directory.ValueString(),
+				Volume: target.VolumeDriver{
+					Driver:  model.Provision.Volume.Driver.ValueString(),
+					Options: expandTexts(model.Provision.Volume.Options),
+				},
 			}
 		}
+		volumeTypes[name] = volumeType
 	}
+	return volumeTypes
 }
 
-// source is the part of a TLS as a source of a credential is.
-func (model *nemoStackTLSSourceModel) source() *nemoStackSourceModel {
-	if model == nil {
-		return nil
+func expandParameters(parameters, secretParameters map[string]types.String, secretVersion types.String) map[string]manifest.Value {
+	values := expandSecretParameters(secretParameters, secretVersion)
+	for name, parameter := range expandTexts(parameters) {
+		values[name] = manifest.NewLiteralValue(parameter)
 	}
-	return &nemoStackSourceModel{Path: model.Path, Env: model.Env, Command: model.Command, Value: model.Value, ValueWO: types.StringNull(), ValueWOVersion: types.StringNull()}
-}
-
-// expandCredentials are the credentials as nemo reads them, by name.
-func expandCredentials(sources map[string]nemoStackSourceModel, directory string) []valuesource.Strategy {
-	var strategies []valuesource.Strategy
-	for _, name := range slices.Sorted(maps.Keys(sources)) {
-		source := sources[name]
-		if read := expandSource(&source, directory); read != nil {
-			strategies = append(strategies, valuesource.Strategy{Name: name, Source: *read})
-		}
-	}
-	return strategies
-}
-
-func expandStrings(ctx context.Context, value types.Map, diags *diag.Diagnostics) map[string]string {
-	if value.IsNull() || value.IsUnknown() {
-		return nil
-	}
-	var values map[string]string
-	diags.Append(value.ElementsAs(ctx, &values, false)...)
 	return values
 }
 
-// flattenTarget is the target an installation was made on, as Terraform
-// holds it.
-func flattenTarget(ctx context.Context, given target.Target, diags *diag.Diagnostics) *nemoStackTargetModel {
-	model := &nemoStackTargetModel{
-		Orchestrator: optionalString(given.Orchestrator),
-		Host:         optionalString(given.Host),
-		Context:      optionalString(given.Context),
-		Images:       types.StringValue(cmp.Or(given.Images, target.ImagesRegistry)),
-	}
-	if tls := given.TLS; tls != nil {
-		model.TLS = &nemoStackTLSModel{CA: flattenTLSSource(tls.CA), Cert: flattenTLSSource(tls.Cert), Key: flattenTLSSource(tls.Key)}
-	}
-	for name, volume := range given.Volumes {
-		if model.Volumes == nil {
-			model.Volumes = map[string]nemoStackVolumeTypeModel{}
+func expandSecretParameters(parameters map[string]types.String, version types.String) map[string]manifest.Value {
+	values := map[string]manifest.Value{}
+	for name, parameter := range expandTexts(parameters) {
+		values[name] = manifest.Value{
+			Source: &manifest.Source{
+				Key:   host.SourceValue,
+				Value: parameter,
+			},
+			Version: version.ValueString(),
 		}
-		driver := flattenVolumeDriver(ctx, volume.VolumeDriver, diags)
-		volumeType := nemoStackVolumeTypeModel{Driver: driver.Driver, Options: driver.Options}
-		if provision := volume.Provision; provision != nil {
-			volumeType.Provision = &nemoStackVolumeProvisionModel{Directory: types.StringValue(provision.Directory), Volume: flattenVolumeDriver(ctx, provision.Volume, diags)}
+	}
+	return values
+}
+
+// expandCredentials returns the credentials sorted by name, without those that
+// have no source.
+func expandCredentials(models map[string]credentialModel) []manifest.Credential {
+	var credentials []manifest.Credential
+	for _, name := range slices.Sorted(maps.Keys(models)) {
+		source := expandSource(models[name].sourceModel)
+		if source == nil {
+			continue
 		}
-		model.Volumes[name] = volumeType
+		credentials = append(credentials, manifest.Credential{
+			Name:    name,
+			Source:  *source,
+			Version: models[name].ValueWOVersion.ValueString(),
+		})
 	}
-	return model
+	return credentials
 }
 
-func flattenVolumeDriver(ctx context.Context, driver target.VolumeDriver, diags *diag.Diagnostics) nemoStackVolumeDriverModel {
-	return nemoStackVolumeDriverModel{Driver: optionalString(driver.Driver), Options: flattenStrings(ctx, driver.Options, diags)}
-}
-
-func flattenInstaller(installer target.Installer) *nemoStackInstallerModel {
-	if installer.Driver == "" && installer.Kubernetes == nil {
-		return nil
-	}
-	model := &nemoStackInstallerModel{Driver: optionalString(installer.Driver)}
-	if kubernetes := installer.Kubernetes; kubernetes != nil {
-		model.Kubernetes = &nemoStackKubernetesModel{Namespace: optionalString(kubernetes.Namespace), Kubeconfig: optionalString(kubernetes.Kubeconfig)}
-	}
-	return model
-}
-
-// objectAttributes are the attributes of an object of the stack.
-var objectAttributes = map[string]attr.Type{"kind": types.StringType, "name": types.StringType, "users": types.ListType{ElemType: types.StringType}}
-
-// flattenObjects are the objects the installations declare, each with
-// those that use it.
-func flattenObjects(objects []storage.ObjectUse, diags *diag.Diagnostics) types.List {
-	elements := make([]attr.Value, 0, len(objects))
-	for _, object := range objects {
-		users, found := types.ListValueFrom(context.Background(), types.StringType, object.Users)
-		diags.Append(found...)
-		value, found := types.ObjectValue(objectAttributes, map[string]attr.Value{"kind": types.StringValue(object.Kind), "name": types.StringValue(object.Name), "users": users})
-		diags.Append(found...)
-		elements = append(elements, value)
-	}
-	list, found := types.ListValue(types.ObjectType{AttrTypes: objectAttributes}, elements)
-	diags.Append(found...)
-	return list
-}
-
-// flattenInstallation is an installation Terraform does not know: its
-// bundle's file, else its repository and the version deployed.
-func flattenInstallation(installation storage.Installation) nemoStackInstallationModel {
-	model := nemoStackInstallationModel{
-		Name:       types.StringValue(installation.Name),
-		Version:    types.StringNull(),
-		Repository: types.StringNull(),
-		File:       types.StringNull(),
-		Parameters: types.MapNull(types.StringType),
-		Override:   optionalString(installation.Parameters[cnab.ParameterOverride]),
-	}
-	if file := installation.Bundle.File; file != "" {
-		model.File = types.StringValue(file)
-		return model
-	}
-	model.Repository, model.Version = optionalString(installation.Bundle.Repository), optionalString(deployedVersion(installation))
-	return model
-}
-
-// deployedVersion is the version of the bundle the installation's last
-// action ran.
-func deployedVersion(installation storage.Installation) string {
-	return cmp.Or(installation.Status.BundleVersion, installation.Bundle.Version)
-}
-
-func flattenSource(source *valuesource.Source) *nemoStackSourceModel {
-	if source == nil {
-		return nil
-	}
-	model := &nemoStackSourceModel{Path: types.StringNull(), Env: types.StringNull(), Command: types.StringNull(), Value: types.StringNull(), ValueWO: types.StringNull(), ValueWOVersion: types.StringNull()}
-	value := types.StringValue(source.Value)
-	switch source.Key {
-	case host.SourcePath:
-		model.Path = value
-	case host.SourceEnv:
-		model.Env = value
-	case host.SourceCommand:
-		model.Command = value
+// expandSource returns the source that a model describes, or nil if every
+// attribute is null.
+func expandSource(model sourceModel) *manifest.Source {
+	switch {
+	case !model.ValueWO.IsNull():
+		return &manifest.Source{Key: host.SourceValue, Value: model.ValueWO.ValueString()}
+	case !model.Value.IsNull():
+		return &manifest.Source{Key: host.SourceValue, Value: model.Value.ValueString()}
+	case !model.Env.IsNull():
+		return &manifest.Source{Key: host.SourceEnv, Value: model.Env.ValueString()}
+	case !model.Path.IsNull():
+		return &manifest.Source{Key: host.SourcePath, Value: model.Path.ValueString()}
+	case !model.Command.IsNull():
+		return &manifest.Source{Key: host.SourceCommand, Value: model.Command.ValueString()}
 	default:
-		model.Value = value
-	}
-	return model
-}
-
-func flattenTLSSource(source *valuesource.Source) *nemoStackTLSSourceModel {
-	model := flattenSource(source)
-	if model == nil {
 		return nil
 	}
-	return &nemoStackTLSSourceModel{Path: model.Path, Env: model.Env, Command: model.Command, Value: model.Value}
 }
 
-func flattenStrings(ctx context.Context, values map[string]string, diags *diag.Diagnostics) types.Map {
-	if values == nil {
-		return types.MapNull(types.StringType)
+// expandTexts returns the values that are not null. A value is null, for
+// example, if it comes from an optional variable that is not set.
+func expandTexts(values map[string]types.String) map[string]string {
+	texts := map[string]string{}
+	for name, value := range values {
+		if !value.IsNull() {
+			texts[name] = value.ValueString()
+		}
 	}
-	value, mapDiags := types.MapValueFrom(ctx, types.StringType, values)
-	diags.Append(mapDiags...)
-	return value
-}
-
-func optionalString(value string) types.String {
-	if value == "" {
-		return types.StringNull()
-	}
-	return types.StringValue(value)
+	return texts
 }

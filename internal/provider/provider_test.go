@@ -2,94 +2,195 @@ package provider
 
 import (
 	"context"
-	"fmt"
-	"path/filepath"
-	"regexp"
+	"encoding/json"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
-	"github.com/hashicorp/terraform-plugin-framework/providerserver"
-	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
-	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
-	"github.com/moby/moby/client"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
-	"github.com/sntns/nemo/pkg/runtime"
-	"github.com/sntns/nemo/pkg/target"
+	"github.com/sntns/nemo/pkg/builtins"
+	"github.com/sntns/nemo/pkg/engine"
 )
 
-// testAccProtoV6ProviderFactories serve the provider to the Terraform CLI of
-// each acceptance test.
-var testAccProtoV6ProviderFactories = map[string]func() (tfprotov6.ProviderServer, error){
-	"nemo": providerserver.NewProtocol6WithError(New("test")()),
-}
-
-// testAccPreCheck checks that the environment's Docker answers: the
-// acceptance tests deploy there.
-func testAccPreCheck(t *testing.T) {
+func newTestEngine(t *testing.T) *engine.Engine {
 	t.Helper()
-	api, err := runtime.Connect(target.Target{})
-	require.NoError(t, err)
-	defer api.Close()
-	_, err = api.Ping(context.Background(), client.PingOptions{})
-	require.NoError(t, err, "the acceptance tests deploy on the environment's Docker")
+	nemoEngine, err := engine.New(engine.WithPlugins(builtins.Plugins()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return nemoEngine
 }
 
-func TestNemoProvider_schema(t *testing.T) {
-	t.Parallel()
+func getProviderSchema(t *testing.T, nemoProvider provider.Provider) schema.Schema {
+	t.Helper()
 	var resp provider.SchemaResponse
-	New("test")().Schema(context.Background(), provider.SchemaRequest{}, &resp)
-	assert.False(t, resp.Diagnostics.HasError(), resp.Diagnostics)
-	assert.False(t, resp.Schema.ValidateImplementation(context.Background()).HasError(), "a schema the framework serves")
+	nemoProvider.Schema(t.Context(), provider.SchemaRequest{}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	return resp.Schema
 }
 
-func TestNemoConnection_over(t *testing.T) {
-	t.Parallel()
-	tls := &nemoStackTLSModel{CA: &nemoStackTLSSourceModel{Path: types.StringValue("ca.pem")}}
-	connection := &nemoConnection{Host: types.StringValue("tcp://10.1.0.10:2376"), Context: types.StringNull(), TLS: tls}
-	stack := func(host string) nemoStackResourceModel {
-		target := &nemoStackTargetModel{Orchestrator: types.StringValue("swarm"), Host: types.StringNull(), Context: types.StringNull()}
-		if host != "" {
-			target.Host = types.StringValue(host)
-		}
-		return nemoStackResourceModel{Target: target}
+// decodeValue returns a value of Terraform from JSON. The attributes that the
+// JSON does not have are null.
+func decodeValue(t *testing.T, document string, valueType tftypes.Type) tftypes.Value {
+	t.Helper()
+	value, err := tfprotov6.DynamicValue{JSON: []byte(document)}.Unmarshal(valueType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
+
+// configureProvider returns what a provider block gives to the resources.
+func configureProvider(t *testing.T, providerBlock string) *nemoProviderData {
+	t.Helper()
+	nemoProvider := New("test", newTestEngine(t))()
+	providerSchema := getProviderSchema(t, nemoProvider)
+	req := provider.ConfigureRequest{
+		Config: tfsdk.Config{
+			Schema: providerSchema,
+			Raw:    decodeValue(t, providerBlock, providerSchema.Type().TerraformType(t.Context())),
+		},
+	}
+	var resp provider.ConfigureResponse
+	nemoProvider.Configure(t.Context(), req, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	providerData, ok := resp.ResourceData.(*nemoProviderData)
+	if !ok {
+		t.Fatalf("expected *nemoProviderData, got %T", resp.ResourceData)
+	}
+	return providerData
+}
+
+func TestSchemas(t *testing.T) {
+	nemoEngine := newTestEngine(t)
+	nemoProvider := New("test", nemoEngine)()
+	diags := getProviderSchema(t, nemoProvider).ValidateImplementation(t.Context())
+	if diags.HasError() {
+		t.Errorf("provider: %v", diags)
 	}
 
-	given := stack("")
-	over := connection.over(given)
-	assert.Equal(t, "tcp://10.1.0.10:2376", over.Target.Host.ValueString(), "a stack without host reaches the provider's")
-	assert.Same(t, tls, over.Target.TLS, "with the provider's TLS")
-	assert.True(t, given.Target.Host.IsNull(), "the stack's model, which the state keeps, is left as it is")
+	var stackSchema resource.SchemaResponse
+	(&nemoStackResource{engine: nemoEngine}).Schema(t.Context(), resource.SchemaRequest{}, &stackSchema)
+	diags = stackSchema.Schema.ValidateImplementation(t.Context())
+	if diags.HasError() {
+		t.Errorf("nemo_stack: %v", diags)
+	}
 
-	own := stack("ssh://deploy@prod-1")
-	assert.Equal(t, own, connection.over(own), "a stack's own host comes over the provider's")
-	assert.Equal(t, given, (*nemoConnection)(nil).over(given), "a provider not configured yet changes nothing")
+	for _, newDataSource := range nemoProvider.DataSources(t.Context()) {
+		var dataSourceSchema datasource.SchemaResponse
+		newDataSource().Schema(t.Context(), datasource.SchemaRequest{}, &dataSourceSchema)
+		diags := dataSourceSchema.Schema.ValidateImplementation(t.Context())
+		if diags.HasError() {
+			t.Errorf("data source: %v", diags)
+		}
+	}
 }
 
-// A stack whose target gives no host, deployed on the provider's: the
-// environment's Docker, by its address.
-func TestAccNemoStack_providerHost(t *testing.T) {
-	name := "tf-acc-provider"
-	api, err := runtime.Connect(target.Target{})
-	require.NoError(t, err)
-	host := api.DaemonHost()
-	require.NoError(t, api.Close())
-	bundle, err := filepath.Abs(filepath.Join("..", "..", "testdata", "bundles", "hello", "bundle.json"))
-	require.NoError(t, err)
+func TestProviderMetadata(t *testing.T) {
+	var resp provider.MetadataResponse
+	New("0.8.0", newTestEngine(t))().Metadata(t.Context(), provider.MetadataRequest{}, &resp)
+	if resp.TypeName != "nemo" || resp.Version != "0.8.0" {
+		t.Errorf("expected nemo 0.8.0, got %s %s", resp.TypeName, resp.Version)
+	}
+}
 
-	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { testAccPreCheck(t) },
-		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		CheckDestroy:             checkNemoStackDestroyed(name),
-		Steps: []resource.TestStep{{
-			Config: fmt.Sprintf(loadTestConfiguration(t, "nemo_stack", "testAccNemoStack_provider"), name, bundle, host),
-			Check: resource.ComposeTestCheckFunc(
-				resource.TestCheckNoResourceAttr("nemo_stack.test", "target.host"),
-				resource.TestMatchResourceAttr("nemo_stack.test", "manifest", regexp.MustCompile(regexp.QuoteMeta("host: "+host))),
-				checkNemoStackInstalled(name, "hello"),
-			),
-		}},
-	})
+func TestConfigure(t *testing.T) {
+	providerData := configureProvider(t, `{
+		"credentials": {
+			"vendor-token": {"env": "VENDOR_TOKEN"},
+			"without-value": {}
+		},
+		"parameters": {
+			"admin-password": "s3cret",
+			"without-value": null
+		},
+		"installations": {
+			"api": {
+				"credentials": {"vendor-token": {"value": "of-the-api"}},
+				"parameters": {"payment-key": "k1"}
+			}
+		}
+	}`)
+	callerInputs, err := json.MarshalIndent(providerData.callerInputs, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const expected = `{
+  "Parameters": null,
+  "Credentials": null,
+  "Installations": {
+    "api": {
+      "Parameters": {
+        "payment-key": {
+          "value": "k1"
+        }
+      },
+      "Credentials": [
+        {
+          "name": "vendor-token",
+          "source": {
+            "value": "of-the-api"
+          }
+        }
+      ]
+    }
+  },
+  "AllStacks": {
+    "Parameters": {
+      "admin-password": {
+        "value": "s3cret"
+      }
+    },
+    "Credentials": [
+      {
+        "name": "vendor-token",
+        "source": {
+          "env": "VENDOR_TOKEN"
+        }
+      }
+    ]
+  }
+}`
+	if string(callerInputs) != expected {
+		t.Errorf("expected\n%s\ngot\n%s", expected, callerInputs)
+	}
+}
+
+// A value of the block may come from a resource that is not created yet.
+func TestConfigureUnknownValue(t *testing.T) {
+	nemoProvider := New("test", newTestEngine(t))()
+	providerSchema := getProviderSchema(t, nemoProvider)
+	blockType, ok := providerSchema.Type().TerraformType(t.Context()).(tftypes.Object)
+	if !ok {
+		t.Fatal("expected an object")
+	}
+	attributes := map[string]tftypes.Value{}
+	for name, attributeType := range blockType.AttributeTypes {
+		attributes[name] = tftypes.NewValue(attributeType, nil)
+	}
+	attributes["host"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+
+	var resp provider.ConfigureResponse
+	nemoProvider.Configure(context.Background(), provider.ConfigureRequest{
+		Config: tfsdk.Config{
+			Schema: providerSchema,
+			Raw:    tftypes.NewValue(blockType, attributes),
+		},
+	}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	providerData, ok := resp.ResourceData.(*nemoProviderData)
+	if !ok || !providerData.hasUnknownValues {
+		t.Errorf("expected a block with unknown values, got %+v", resp.ResourceData)
+	}
 }

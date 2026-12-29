@@ -14,7 +14,7 @@ require (
 	github.com/hashicorp/terraform-plugin-testing v1.16.0
 	github.com/moby/moby/api v1.57.1
 	github.com/moby/moby/client v0.6.4
-	github.com/sntns/nemo v0.23.2
+	github.com/sntns/nemo v0.23.3
 )
 
 require (

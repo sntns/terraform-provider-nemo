@@ -63,7 +63,7 @@ func TestConvertErrorRemedy(t *testing.T) {
 				Stack:  "shop",
 				Target: "swarm k2x9",
 			},
-			expectedDetail: `If the stack is no longer wanted there, uninstall it with the configuration that installed it. If a move of this resource that failed left it there, remove it by hand. If swarm k2x9 no longer exists, run nemo stack rm shop --target swarm:k2x9 --records RECORDS --force, where RECORDS is the attribute records of the resource. If the resource has none, first set one and apply.`,
+			expectedDetail: `If another configuration installed it there, uninstall it with this one. If this resource left it there, do it with the nemo command. To uninstall it from there, write the attribute manifest of the resource in a file, and run nemo down -f FILE --host ADDRESS --target swarm:k2x9, or with --context CONTEXT instead of --host. If swarm k2x9 no longer exists, run nemo stack rm shop --target swarm:k2x9 --records RECORDS --force, where RECORDS is the attribute records. If the resource has no records, first set it and apply.`,
 		},
 		{
 			remedy: errdefs.Remedy{

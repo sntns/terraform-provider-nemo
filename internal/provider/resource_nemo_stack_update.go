@@ -29,7 +29,6 @@ func (r *nemoStackResource) Update(ctx context.Context, req resource.UpdateReque
 	var state nemoStackResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	resp.Diagnostics.Append(readPrivateValue(ctx, req.Private, privateLeftTargetsKey, &state.leftTargetIDs)...)
-	resp.Diagnostics.Append(readPrivateValue(ctx, req.Private, privateFormerTargetsKey, &state.formerTargetIDs)...)
 	encodedPlan, diags := req.Private.GetKey(ctx, privatePlanKey)
 	resp.Diagnostics.Append(diags...)
 	resp.Diagnostics.Append(resp.Private.SetKey(ctx, privatePlanKey, nil)...)
@@ -93,8 +92,7 @@ func (r *nemoStackResource) Update(ctx context.Context, req resource.UpdateReque
 	}
 	stack.TargetID = r.findInstalledTarget(ctx, stack, target.ParseIdentity(result.Plan.Target), err == nil)
 	plannedState.InstalledOn = flattenTargetID(stack.TargetID)
-	plannedState.leftTargetIDs = findLeftTargets(state, stack.TargetID, err == nil)
-	plannedState.formerTargetIDs = findFormerTargets(state, stack.TargetID, err == nil)
+	plannedState.leftTargetIDs = findLeftTargets(state, stack.TargetID)
 
 	// Move the records. If the apply or the move failed, they stay where they are
 	// and the next apply moves them.
@@ -114,10 +112,12 @@ func (r *nemoStackResource) Update(ctx context.Context, req resource.UpdateReque
 	}
 
 	// Save what was done in the state, even after a ^C
-	_, _, diags = r.refreshState(context.WithoutCancel(ctx), stack, &plannedState)
+	stackRecords, isRefreshed, diags := r.refreshState(context.WithoutCancel(ctx), stack, &plannedState)
 	resp.Diagnostics.Append(diags...)
+	if isRefreshed {
+		plannedState.leftTargetIDs = keepRecordedTargets(plannedState.leftTargetIDs, stackRecords)
+	}
 	resp.Diagnostics.Append(writePrivateValue(ctx, resp.Private, privateLeftTargetsKey, plannedState.leftTargetIDs)...)
-	resp.Diagnostics.Append(writePrivateValue(ctx, resp.Private, privateFormerTargetsKey, plannedState.formerTargetIDs)...)
 	resp.Diagnostics.Append(saveState(ctx, &plannedState, &resp.State, resp.Identity)...)
 }
 
@@ -139,44 +139,50 @@ func (r *nemoStackResource) findInstalledTarget(ctx context.Context, stack engin
 	return appliedTargetID
 }
 
-// findLeftTargets returns the targets that the stack has left after an apply that
-// put it on targetID. After a successful move, the records no longer have the
-// stack on the former target: if they have it again later, it is somebody else's.
-func findLeftTargets(state nemoStackResourceModel, targetID records.TargetID, isSuccessful bool) []records.TargetID {
+// findLeftTargets returns the targets that the stack has left after an apply that put it on
+// targetID, the last one first.
+func findLeftTargets(state nemoStackResourceModel, targetID records.TargetID) []records.TargetID {
 	leftTargetIDs := []records.TargetID{}
-	for _, leftTargetID := range state.leftTargetIDs {
-		if leftTargetID != targetID {
-			leftTargetIDs = append(leftTargetIDs, leftTargetID)
+	for _, previousTargetID := range state.previousTargetIDs() {
+		if previousTargetID != targetID {
+			leftTargetIDs = append(leftTargetIDs, previousTargetID)
 		}
-	}
-	isMoved := !state.lastAppliedTargetID().IsZero() && state.lastAppliedTargetID() != targetID
-	if isMoved && !isSuccessful {
-		leftTargetIDs = append(leftTargetIDs, state.lastAppliedTargetID())
 	}
 	return leftTargetIDs
 }
 
-// findFormerTargets returns the targets where an update that worked left the stack, after
-// an apply that put it on targetID.
-func findFormerTargets(state nemoStackResourceModel, targetID records.TargetID, isSuccessful bool) []records.TargetID {
-	formerTargetIDs := []records.TargetID{}
-	for _, formerTargetID := range state.formerTargetIDs {
-		if formerTargetID != targetID {
-			formerTargetIDs = append(formerTargetIDs, formerTargetID)
+// keepRecordedTargets returns the targets where the records still have the stack. If it was
+// uninstalled from one of them, what comes there later may be the stack of somebody else.
+func keepRecordedTargets(targetIDs []records.TargetID, stackRecords *records.StackRecords) []records.TargetID {
+	recordedTargetIDs := []records.TargetID{}
+	for _, targetID := range targetIDs {
+		if len(listInstallationsOnTarget(stackRecords, targetID)) > 0 {
+			recordedTargetIDs = append(recordedTargetIDs, targetID)
 		}
 	}
-	isMoved := !state.lastAppliedTargetID().IsZero() && state.lastAppliedTargetID() != targetID
-	if isMoved && isSuccessful {
-		formerTargetIDs = append(formerTargetIDs, state.lastAppliedTargetID())
-	}
-	return formerTargetIDs
+	return recordedTargetIDs
 }
 
 // moveRecords moves the records of the stack to another place, with those of the targets
-// that it left. These go first: if they fail, the next apply moves all of them. If they are
-// copied, but cannot be removed from the first place, the stack uses the new
-// ones, and there is a warning.
+// that it left. If nobody else has the stack in the first place, all the records move at
+// once. Otherwise, those of the left targets go first: if they fail, the next apply moves
+// all of them. If the records are copied, but cannot be removed from the first place, the
+// stack uses the new ones, and there is a warning.
 func (r *nemoStackResource) moveRecords(ctx context.Context, stack, movedStack engine.Stack, leftTargetIDs []records.TargetID) (isMoved bool, diags diag.Diagnostics) {
+	stackRecords, _, err := r.engine.GetRecords(ctx, stack)
+	if err != nil {
+		return false, convertError(err)
+	}
+	isShared := slices.ContainsFunc(listInstalledTargets(stackRecords), func(targetID records.TargetID) bool {
+		return targetID != stack.TargetID && !slices.Contains(leftTargetIDs, targetID)
+	})
+	if !isShared {
+		// CopyRecords copies everything if there is no target.
+		stack.TargetID = records.TargetID{}
+		movedStack.TargetID = records.TargetID{}
+		leftTargetIDs = nil
+	}
+
 	collector := newEventCollector(newLogContext())
 	for _, leftTargetID := range leftTargetIDs {
 		leftStack := stack
@@ -191,7 +197,7 @@ func (r *nemoStackResource) moveRecords(ctx context.Context, stack, movedStack e
 			return false, collector.buildDiagnostics(nil, err)
 		}
 	}
-	err := r.engine.CopyRecords(ctx, stack, movedStack, engine.CopyRecordsOptions{
+	err = r.engine.CopyRecords(ctx, stack, movedStack, engine.CopyRecordsOptions{
 		Events:       collector,
 		RemoveSource: true,
 	})
@@ -234,17 +240,17 @@ func (r *nemoStackResource) findRecords(ctx context.Context, configuration, stat
 	if !hasRecordsToCopy {
 		return configuredStack, nil, nil
 	}
-	diags = r.checkRecordsAreNotShared(ctx, currentStack)
+	diags = r.checkRecordsAreNotShared(ctx, currentStack, state)
 	if diags.HasError() {
 		return engine.Stack{}, nil, diags
 	}
 	return currentStack, &configuredStack, nil
 }
 
-// checkRecordsAreNotShared returns an error if the stack of another target uses
-// an installation that is on no target, such as a bucket. Its records cannot be
+// checkRecordsAreNotShared returns an error if somebody else has the stack on another target,
+// and uses an installation that is on no target, such as a bucket. Its records cannot be
 // moved: only one of the two stacks would have it.
-func (r *nemoStackResource) checkRecordsAreNotShared(ctx context.Context, stack engine.Stack) diag.Diagnostics {
+func (r *nemoStackResource) checkRecordsAreNotShared(ctx context.Context, stack engine.Stack, state nemoStackResourceModel) diag.Diagnostics {
 	stackRecords, _, err := r.engine.GetRecords(ctx, stack)
 	if err != nil {
 		return convertError(err)
@@ -253,8 +259,12 @@ func (r *nemoStackResource) checkRecordsAreNotShared(ctx context.Context, stack 
 	if stackRecords == nil {
 		return diags
 	}
+	previousTargets := []string{}
+	for _, targetID := range state.previousTargetIDs() {
+		previousTargets = append(previousTargets, targetID.String())
+	}
 	for _, name := range slices.Sorted(maps.Keys(stackRecords.Installations)) {
-		if stackRecords.IsSharedByTargets(name) {
+		if len(stackRecords.ListTargetsThatShare(name, previousTargets)) > 0 {
 			diags.AddAttributeError(
 				path.Root("records"),
 				fmt.Sprintf("The records of %s cannot move: %s is also used by the stack of another Docker", stack.Manifest.Name, name),

@@ -536,8 +536,8 @@ func TestStackMoveToAnotherTarget(t *testing.T) {
 									return nil
 								}
 								targetIDs := world.readRecords(t, folder).ListTargets()
-								if len(targetIDs) != 1 || targetIDs[0].ID != "other" {
-									return fmt.Errorf("expected only the new target in the records, got %v", targetIDs)
+								if len(targetIDs) != 2 {
+									return fmt.Errorf("expected both targets in the records, got %v", targetIDs)
 								}
 								return nil
 							},
@@ -640,53 +640,43 @@ func TestFindLeftTargets(t *testing.T) {
 	second := records.TargetID{Kind: "swarm", ID: "second"}
 	third := records.TargetID{Kind: "swarm", ID: "third"}
 	for _, test := range []struct {
-		name         string
-		state        nemoStackResourceModel
-		targetID     records.TargetID
-		isSuccessful bool
-		expected     []records.TargetID
+		name     string
+		state    nemoStackResourceModel
+		targetID records.TargetID
+		expected []records.TargetID
 	}{
 		{
-			name:         "first apply after an import",
-			targetID:     first,
-			isSuccessful: true,
-			expected:     []records.TargetID{},
+			name:     "first apply after an import",
+			targetID: first,
+			expected: []records.TargetID{},
 		},
 		{
-			name:     "failed update without a move",
+			name:     "update without a move",
 			state:    nemoStackResourceModel{InstalledOn: types.StringValue(first.String())},
 			targetID: first,
 			expected: []records.TargetID{},
 		},
 		{
-			name:     "failed move",
+			name:     "move",
 			state:    nemoStackResourceModel{InstalledOn: types.StringValue(first.String())},
 			targetID: second,
 			expected: []records.TargetID{first},
 		},
 		{
-			name:     "second failed move",
+			name:     "second move",
 			state:    nemoStackResourceModel{InstalledOn: types.StringValue(second.String()), leftTargetIDs: []records.TargetID{first}},
 			targetID: third,
-			expected: []records.TargetID{first, second},
+			expected: []records.TargetID{second, first},
 		},
 		{
-			name:         "successful return",
-			state:        nemoStackResourceModel{InstalledOn: types.StringValue(second.String()), leftTargetIDs: []records.TargetID{first}},
-			targetID:     first,
-			isSuccessful: true,
-			expected:     []records.TargetID{},
-		},
-		{
-			name:         "successful move",
-			state:        nemoStackResourceModel{InstalledOn: types.StringValue(first.String())},
-			targetID:     second,
-			isSuccessful: true,
-			expected:     []records.TargetID{},
+			name:     "return",
+			state:    nemoStackResourceModel{InstalledOn: types.StringValue(second.String()), leftTargetIDs: []records.TargetID{first}},
+			targetID: first,
+			expected: []records.TargetID{second},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			leftTargetIDs := findLeftTargets(test.state, test.targetID, test.isSuccessful)
+			leftTargetIDs := findLeftTargets(test.state, test.targetID)
 			if !slices.Equal(leftTargetIDs, test.expected) {
 				t.Errorf("expected %v, got %v", test.expected, leftTargetIDs)
 			}

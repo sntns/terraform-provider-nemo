@@ -104,10 +104,10 @@ func (r *nemoStackResource) planDestroy(ctx context.Context, state nemoStackReso
 
 	stack := newStack(r.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID())
 	downPlan, err := r.engine.PlanDown(ctx, stack, engine.DownOptions{
-		Events:           newEventCollector(newLogContext()),
-		CallerInputs:     r.providerData.callerInputs,
-		RemoveVolumes:    removesVolumes,
-		PreviousTargetID: state.lastAppliedTargetID(),
+		Events:            newEventCollector(newLogContext()),
+		CallerInputs:      r.providerData.callerInputs,
+		RemoveVolumes:     removesVolumes,
+		PreviousTargetIDs: state.previousTargetIDs(),
 	})
 	if err != nil {
 		diags.Append(convertError(err)...)
@@ -170,8 +170,8 @@ func (r *nemoStackResource) checkDestroyTarget(ctx context.Context, stack engine
 // checkUninstallsAreInState returns an error if the plan uninstalls an
 // installation that is not in the state, because Terraform did not show it to
 // the user. A run whose result was lost is in the installations of the state,
-// and not in its installed versions. The state does not have what is on a target that an
-// update left: there, it returns a warning.
+// and not in its installed versions. The state does not have what is on a target that the
+// stack left: there, it returns a warning.
 func checkUninstallsAreInState(stackPlan *plan.Plan, state nemoStackResourceModel, importID string) diag.Diagnostics {
 	var diags diag.Diagnostics
 	installedVersions := state.Installed.Elements()
@@ -188,7 +188,7 @@ func checkUninstallsAreInState(stackPlan *plan.Plan, state nemoStackResourceMode
 		if isReturn {
 			diags.AddWarning(
 				fmt.Sprintf("%s %s will be uninstalled from %s", node.Name, node.Bundle.Version, stackPlan.Target),
-				"An apply that failed left it there, and it is no longer in the configuration.",
+				"An apply left it there, and it is no longer in the configuration.",
 			)
 			continue
 		}

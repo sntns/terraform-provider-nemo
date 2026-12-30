@@ -94,6 +94,15 @@ func TestAccStackMoveWithProviderBlock(t *testing.T) {
 					expectRunning(t, secondDocker, stack),
 				),
 			},
+			{
+				// nemo still knows what is on the first Docker: nothing runs there again.
+				Config:           stack.format(t),
+				ConfigPlanChecks: expectUpdate,
+				Check:            expectSameContainer(t, firstDocker, stack, &containerID),
+			},
+			{
+				Config: otherDocker.format(t),
+			},
 		},
 	})
 }

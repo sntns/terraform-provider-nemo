@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -93,6 +94,18 @@ func (w *fakeWorld) expectOperationsWithAddress(expectedOperations ...string) te
 	return func(*terraform.State) error {
 		operations := w.listOperationsWithAddress()
 		if !slices.Equal(operations, expectedOperations) {
+			return fmt.Errorf("expected the operations %q, got %q", expectedOperations, operations)
+		}
+		return nil
+	}
+}
+
+// expectSortedOperationsWithAddress is expectOperationsWithAddress for operations that run
+// at once.
+func (w *fakeWorld) expectSortedOperationsWithAddress(expectedOperations ...string) testresource.TestCheckFunc {
+	return func(*terraform.State) error {
+		operations := slices.Sorted(slices.Values(w.listOperationsWithAddress()))
+		if !slices.Equal(operations, slices.Sorted(slices.Values(expectedOperations))) {
 			return fmt.Errorf("expected the operations %q, got %q", expectedOperations, operations)
 		}
 		return nil
@@ -458,8 +471,8 @@ const (
 	noAddress       = `orchestrator = "swarm"`
 )
 
-// The stack left a Docker because of the provider block. With the records in the state,
-// only what its installers left there tells that it still is on it.
+// The stack left a Docker because of the provider block, and the resource now gives it: the
+// stack is still there, so this is an update.
 func TestStackReplaceOnLeftTarget(t *testing.T) {
 	t.Parallel()
 	world := newFakeWorldWithTwoHosts(t)
@@ -473,17 +486,13 @@ func TestStackReplaceOnLeftTarget(t *testing.T) {
 				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, "", noAddress, ""),
 			},
 			{
-				Config: fmt.Sprintf(addressedStack, "", "", secondAddress, ""),
-			},
-			{
-				Config:      fmt.Sprintf(addressedStack, "", "", firstAddress, ""),
-				ExpectError: regexp.MustCompile("shop: the stack already exists, with database"),
-			},
-			{
-				Config: fmt.Sprintf(addressedStack, "", "", secondAddress, ""),
-				Check: world.expectOperationsWithAddress(
-					"install database: swarm ssh://vm1",
-					"install database: swarm ssh://vm2",
+				Config: fmt.Sprintf(addressedStack, "", "", firstAddress, ""),
+				Check: testresource.ComposeTestCheckFunc(
+					testresource.TestCheckResourceAttr("nemo_stack.shop", "installed_on", "swarm k2x9"),
+					world.expectOperationsWithAddress(
+						"install database: swarm ssh://vm1",
+						"install database: swarm ssh://vm2",
+					),
 				),
 			},
 		},
@@ -727,29 +736,200 @@ resource "nemo_stack" "shop" {
 	})
 }
 
-// The message of the refusal gives this way: legacy is not touched.
+// The message of the refusal gives this way: legacy is not touched. It belongs to this
+// resource alone, so a destroy uninstalls it, even if the move first failed.
 func TestStackMoveWithInstallationOnNoTarget(t *testing.T) {
+	for _, usesSharedRecords := range []bool{false, true} {
+		for _, isFirstMoveFailed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("shared records %v, first move failed %v", usesSharedRecords, isFirstMoveFailed), func(t *testing.T) {
+				t.Parallel()
+				world := newFakeWorldWithTwoHosts(t)
+				recordsAttribute := ""
+				if usesSharedRecords {
+					recordsAttribute = newRecordsAttribute(t.TempDir())
+				}
+				movedConfiguration := fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, recordsAttribute, noAddress, legacyInstallation+"\n"+apiInstallation)
+				steps := []testresource.TestStep{
+					{
+						Config: fmt.Sprintf(addressedStack, "", recordsAttribute, firstAddress, legacyInstallation+"\n"+apiInstallation),
+					},
+					{
+						Config: fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, recordsAttribute, noAddress, legacyInstallation+"\n"+apiInstallation),
+					},
+				}
+				expectedOperations := []string{
+					"install database: swarm ssh://vm1", "install api: swarm ssh://vm1", "install legacy: no Docker",
+					"install database: swarm ssh://vm2", "install api: swarm ssh://vm2",
+				}
+				if isFirstMoveFailed {
+					steps = append(steps, testresource.TestStep{
+						PreConfig:   func() { world.setFailure("api", "disk full") },
+						Config:      movedConfiguration,
+						ExpectError: regexp.MustCompile("disk full"),
+					})
+					expectedOperations = append(expectedOperations, "install api: swarm ssh://vm2")
+				}
+				steps = append(steps, testresource.TestStep{
+					PreConfig: func() { world.setFailure("api", "") },
+					Config:    movedConfiguration,
+					Check:     world.expectSortedOperationsWithAddress(expectedOperations...),
+				})
+				testresource.UnitTest(t, testresource.TestCase{
+					ProtoV6ProviderFactories: world.newProviderFactories(),
+					CheckDestroy:             world.expectSortedOperationsWithAddress(append(expectedOperations, "uninstall api: swarm ssh://vm2", "uninstall database: swarm ssh://vm2", "uninstall legacy: no Docker")...),
+					Steps:                    steps,
+				})
+			})
+		}
+	}
+}
+
+// The stack that stays on the former Docker may use legacy: the plan of a destroy says that
+// it is uninstalled.
+func TestWarnLeftTargets(t *testing.T) {
+	t.Setenv("VENDOR_TOKEN", "of-the-vendor")
+	world := newFakeWorldWithTwoHosts(t)
+	folder := t.TempDir()
+	stack := newSharedStack("shop", folder)
+	stack.Manifest.Target.Host = "ssh://vm1"
+	stack.Manifest.Installations = append(stack.Manifest.Installations, manifest.Installation{Name: "legacy", Bundle: manifest.BundleRef{Version: "1.0.0"}})
+	stack.Manifest.Credentials = []manifest.Credential{{Name: "vendor-token", Source: manifest.Source{Key: "env", Value: "VENDOR_TOKEN"}}}
+	if _, err := world.engine.Up(t.Context(), stack, engine.UpOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	stackResource := &nemoStackResource{engine: world.engine, providerData: &nemoProviderData{}}
+
+	diags := stackResource.warnLeftTargets(t.Context(), nemoStackResourceModel{
+		Name:          types.StringValue("shop"),
+		Records:       types.StringValue(folder),
+		InstalledOn:   types.StringValue("swarm p7q1"),
+		leftTargetIDs: []records.TargetID{{Kind: "swarm", ID: "k2x9"}},
+	})
+
+	if diags.WarningsCount() != 1 {
+		t.Fatalf("expected one warning, got %v", diags)
+	}
+	if summary := diags[0].Summary(); summary != "shop stays on swarm k2x9, with database" {
+		t.Errorf("unexpected summary %q", summary)
+	}
+	if detail := diags[0].Detail(); !strings.Contains(detail, "it uninstalls legacy, on no Docker") {
+		t.Errorf("expected legacy in the detail, got %q", detail)
+	}
+}
+
+// After a move, legacy leaves the configuration: it is uninstalled once.
+func TestStackRemoveInstallationOnNoTargetAfterMove(t *testing.T) {
 	t.Parallel()
 	world := newFakeWorldWithTwoHosts(t)
 	testresource.UnitTest(t, testresource.TestCase{
 		ProtoV6ProviderFactories: world.newProviderFactories(),
 		Steps: []testresource.TestStep{
 			{
-				Config: fmt.Sprintf(addressedStack, "", "", firstAddress, legacyInstallation),
+				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, "", noAddress, legacyInstallation),
 			},
+			{
+				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, "", noAddress, legacyInstallation),
+			},
+			{
+				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, "", noAddress, ""),
+				Check: world.expectSortedOperationsWithAddress(
+					"install database: swarm ssh://vm1",
+					"install database: swarm ssh://vm2",
+					"install legacy: no Docker",
+					"uninstall legacy: no Docker",
+				),
+			},
+		},
+	})
+}
+
+// The machine that the stack left no longer exists. With records, the nemo command makes
+// nemo forget it, and the plan is then empty.
+func TestStackForgetsLeftTarget(t *testing.T) {
+	t.Parallel()
+	world := newFakeWorldWithTwoHosts(t)
+	folder := t.TempDir()
+	movedConfiguration := fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, newRecordsAttribute(folder), noAddress, legacyInstallation)
+	testresource.UnitTest(t, testresource.TestCase{
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
 			{
 				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, "", noAddress, legacyInstallation),
 			},
 			{
 				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, "", noAddress, legacyInstallation),
+			},
+			{
+				Config: movedConfiguration,
 				Check: func(*terraform.State) error {
-					operations := slices.Sorted(slices.Values(world.listOperationsWithAddress()))
-					expectedOperations := []string{"install database: swarm ssh://vm1", "install database: swarm ssh://vm2", "install legacy: no Docker"}
-					if !slices.Equal(operations, expectedOperations) {
-						return fmt.Errorf("expected the operations %q, got %q", expectedOperations, operations)
+					stackRecords := world.readRecords(t, folder)
+					if targetIDs := listInstalledTargets(stackRecords); len(targetIDs) != 2 {
+						return fmt.Errorf("expected the records of both targets, got %v", targetIDs)
+					}
+					if !stackRecords.Installations["legacy"].IsPresent() {
+						return errors.New("expected legacy in the records")
+					}
+					stack := newSharedStack("shop", folder)
+					stack.TargetID = records.TargetID{Kind: "swarm", ID: "k2x9"}
+					return world.engine.RemoveRecords(t.Context(), stack, engine.RemoveRecordsOptions{Force: true})
+				},
+			},
+			{
+				Config:   movedConfiguration,
+				PlanOnly: true,
+			},
+			{
+				Config: movedConfiguration,
+				Check: func(*terraform.State) error {
+					expectedTargets := []records.TargetID{{Kind: "swarm", ID: "p7q1"}}
+					if targetIDs := listInstalledTargets(world.readRecords(t, folder)); !slices.Equal(targetIDs, expectedTargets) {
+						return fmt.Errorf("expected the records of %v, got %v", expectedTargets, targetIDs)
 					}
 					return nil
 				},
+			},
+		},
+	})
+}
+
+// The stack was uninstalled from the Docker that it left, and somebody else installed
+// theirs there since: the return is refused.
+func TestStackReturnToTargetOfAnotherClient(t *testing.T) {
+	t.Parallel()
+	world := newFakeWorldWithTwoHosts(t)
+	folder := t.TempDir()
+	recordsAttribute := newRecordsAttribute(folder)
+	movedConfiguration := fmt.Sprintf(addressedStack, `host = "ssh://vm2"`, recordsAttribute, noAddress, "")
+	otherStack := newSharedStack("shop", folder)
+	otherStack.Manifest.Target.Host = "ssh://vm1"
+	testresource.UnitTest(t, testresource.TestCase{
+		ProtoV6ProviderFactories: world.newProviderFactories(),
+		Steps: []testresource.TestStep{
+			{
+				Config: fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, recordsAttribute, noAddress, ""),
+			},
+			{
+				Config: movedConfiguration,
+			},
+			{
+				PreConfig: func() {
+					if _, err := world.engine.Down(t.Context(), otherStack, engine.DownOptions{}); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: movedConfiguration,
+			},
+			{
+				PreConfig: func() {
+					if _, err := world.engine.Up(t.Context(), otherStack, engine.UpOptions{}); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config:      fmt.Sprintf(addressedStack, `host = "ssh://vm1"`, recordsAttribute, noAddress, ""),
+				ExpectError: regexp.MustCompile("shop: the stack already exists on swarm k2x9, with database"),
+			},
+			{
+				Config: movedConfiguration,
 			},
 		},
 	})

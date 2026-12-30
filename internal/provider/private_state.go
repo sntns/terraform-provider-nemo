@@ -11,8 +11,6 @@ import (
 const (
 	// privateLeftTargetsKey is the key of leftTargetIDs.
 	privateLeftTargetsKey = "left_targets"
-	// privateFormerTargetsKey is the key of formerTargetIDs.
-	privateFormerTargetsKey = "former_targets"
 	// privatePlanKey is the key of the plan that ModifyPlan saves for Update.
 	privatePlanKey = "plan"
 	// privateWriteOnlyKey is the key of the write-only values that this plan was made with.

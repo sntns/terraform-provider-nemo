@@ -36,7 +36,6 @@ func (r *nemoStackResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	if !isCreate {
 		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 		resp.Diagnostics.Append(readPrivateValue(ctx, req.Private, privateLeftTargetsKey, &state.leftTargetIDs)...)
-		resp.Diagnostics.Append(readPrivateValue(ctx, req.Private, privateFormerTargetsKey, &state.formerTargetIDs)...)
 	}
 	var plannedName types.String
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("name"), &plannedName)...)
@@ -136,12 +135,12 @@ func (r *nemoStackResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 
 	// Make the plan
 	upPlan, err := r.engine.PlanUp(ctx, stack, engine.UpOptions{
-		Events:           newEventCollector(newLogContext()),
-		Policy:           plan.PolicyOnChange,
-		CallerInputs:     r.providerData.callerInputs,
-		CheckStatuses:    true,
-		PreviousTargetID: state.lastAppliedTargetID(),
-		CreateOnly:       isCreate,
+		Events:            newEventCollector(newLogContext()),
+		Policy:            plan.PolicyOnChange,
+		CallerInputs:      r.providerData.callerInputs,
+		CheckStatuses:     true,
+		PreviousTargetIDs: state.previousTargetIDs(),
+		CreateOnly:        isCreate,
 	})
 	if err != nil {
 		resp.Diagnostics.Append(convertError(err)...)
@@ -222,20 +221,20 @@ func (r *nemoStackResource) checkNewTargetIsFree(ctx context.Context, configurat
 		return diags
 	}
 
-	// The records do not have it. What runs there is this stack if it was there before.
-	if !slices.Contains(state.formerTargetIDs, targetID) {
-		err := r.engine.CheckStackIsNew(ctx, stack)
-		if errdefs.IsAlreadyExists(err) {
-			diags.AddError(
-				err.Error(),
-				fmt.Sprintf("It runs on %[1]s, and its records are in another place. The last apply was on %[2]s. If the host or the context is wrong, set it back. To install this stack there, first uninstall the existing one, or give another name.\n"+
-					"If an apply of this resource installed it and was interrupted, run terraform state rm nemo_stack.NAME, then terraform import nemo_stack.NAME %[3]s, and apply. Terraform then forgets what is on %[2]s.", targetID, state.lastAppliedTargetID(), formatImportID(configuration)),
-			)
-			return diags
-		}
-		if err != nil {
-			return convertError(err)
-		}
+	// The records do not have it, but it may run there. They are not given: they may have an
+	// installation of this resource that is on no target, such as a bucket.
+	stackWithoutRecords := newStack(r.expandConfiguration(configuration), types.StringNull(), types.StringNull(), records.TargetID{})
+	err = r.engine.CheckStackIsNew(ctx, stackWithoutRecords)
+	if errdefs.IsAlreadyExists(err) {
+		diags.AddError(
+			err.Error(),
+			fmt.Sprintf("It runs on %[1]s, and its records are in another place. The last apply was on %[2]s. If the host or the context is wrong, set it back. To install this stack there, first uninstall the existing one, or give another name.\n"+
+				"If an apply of this resource installed it and was interrupted, run terraform state rm nemo_stack.NAME, then terraform import nemo_stack.NAME %[3]s, and apply. Terraform then forgets what is on %[2]s.", targetID, state.lastAppliedTargetID(), formatImportID(configuration)),
+		)
+		return diags
+	}
+	if err != nil {
+		return convertError(err)
 	}
 	if state.Records.ValueString() != configuration.Records.ValueString() {
 		diags.AddAttributeError(

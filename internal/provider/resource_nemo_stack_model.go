@@ -9,15 +9,9 @@ import (
 )
 
 type nemoStackResourceModel struct {
-	// leftTargetIDs are the targets that the stack left because of an update that
-	// failed. The stack is still there, so an update can go back to them. They are
-	// saved in the private state.
+	// leftTargetIDs are the targets that the stack left with an update, and where the records
+	// still have it: an update can go back to them. They are saved in the private state.
 	leftTargetIDs []records.TargetID
-
-	// formerTargetIDs are the targets that the stack left with an update that worked. The
-	// records forget them, but what runs there is still this stack: an update can go back
-	// to them. They are saved in the private state.
-	formerTargetIDs []records.TargetID
 
 	Name                   types.String                 `tfsdk:"name"`
 	Remote                 types.String                 `tfsdk:"remote"`
@@ -45,6 +39,15 @@ type nemoStackResourceModel struct {
 // know it, because they may have the stack on several targets.
 func (m nemoStackResourceModel) lastAppliedTargetID() records.TargetID {
 	return target.ParseIdentity(m.InstalledOn.ValueString())
+}
+
+// previousTargetIDs returns the target of the last apply, then those that the stack left
+// before. What is there belongs to this resource, and not to somebody else.
+func (m nemoStackResourceModel) previousTargetIDs() []records.TargetID {
+	if m.lastAppliedTargetID().IsZero() {
+		return m.leftTargetIDs
+	}
+	return append([]records.TargetID{m.lastAppliedTargetID()}, m.leftTargetIDs...)
 }
 
 type stackTargetModel struct {

@@ -81,8 +81,7 @@ func formatRemedy(remedy errdefs.Remedy) string {
 		return fmt.Sprintf("Set target.host or target.context to the Docker of %s and apply, to read the result of the run. Then set the current one again.", remedy.Target)
 
 	case errdefs.RemedyUninstallFromTarget:
-		targetFlag := quoteForShell(strings.Replace(remedy.Target, " ", ":", 1))
-		return fmt.Sprintf("If the stack is no longer wanted there, uninstall it with the configuration that installed it. If a move of this resource that failed left it there, remove it by hand. If %s no longer exists, run nemo stack rm %s --target %s --records RECORDS --force, where RECORDS is the attribute records of the resource. If the resource has none, first set one and apply.", remedy.Target, remedy.Stack, targetFlag)
+		return "If another configuration installed it there, uninstall it with this one. If this resource left it there, do it with the nemo command. " + formatLeftTargetAdvice(remedy.Stack, remedy.Target)
 
 	case errdefs.RemedyFindRecords:
 		return "Destroy the stack where its records are: in the state of another configuration, in a shared location, or in the folder ~/.nemo of a user."
@@ -90,6 +89,15 @@ func formatRemedy(remedy errdefs.Remedy) string {
 	default:
 		return ""
 	}
+}
+
+// formatLeftTargetAdvice says how to remove a stack from a target that the resource left. Only
+// the nemo command does it, so the records must be in a place that it can read.
+func formatLeftTargetAdvice(stackName, targetName string) string {
+	targetFlag := quoteForShell(strings.Replace(targetName, " ", ":", 1))
+	return fmt.Sprintf("To uninstall it from there, write the attribute manifest of the resource in a file, and run nemo down -f FILE --host ADDRESS --target %[1]s, or with --context CONTEXT instead of --host. "+
+		"If %[2]s no longer exists, run nemo stack rm %[3]s --target %[1]s --records RECORDS --force, where RECORDS is the attribute records. "+
+		"If the resource has no records, first set it and apply.", targetFlag, targetName, stackName)
 }
 
 // findAttribute returns the name to show for a place of the manifest, such as

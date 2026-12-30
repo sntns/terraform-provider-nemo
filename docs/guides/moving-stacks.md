@@ -23,7 +23,17 @@ In both cases:
 - **The data does not move.** The volumes of the new Docker are empty. Those of the former one stay there, unless `remove_volumes_on_destroy` is true and the stack is replaced. Copy the data first.
 - The stack stops during a replacement, because it is uninstalled first.
 
-After a change of the provider block, a warning of the plan says what stays on the former Docker. If you do not want to keep it there, do not apply: set the former address again, destroy, then change the address. After the apply, nemo no longer knows what is on the former Docker: you must remove its services, networks and volumes by hand. If the new address was a mistake, set the former one back and apply: the stack uses what runs there again.
+After a change of the provider block, the plans warn that the stack is still on the former Docker. nemo still knows what is there: if you set the former address back and apply, it continues from there. Terraform does not uninstall it. To do it, `records` must be set, so that the `nemo` command can read them. Write the attribute `manifest` in a file, then:
+
+```shell
+nemo down -f shop.yaml --host ssh://deploy@old.example.com --target swarm:k2x9
+```
+
+With a context instead of a host, write `--context` instead of `--host`.
+
+A destroy only uninstalls the stack from the last Docker, with what is on no Docker, such as a bucket, even if the stack on the former Docker still uses it. The state then forgets the former one. The plan warns of both.
+
+If `target` of the resource gives a Docker that the stack left this way, this is an update too: the stack is already there.
 
 ### The plan refuses the move
 
@@ -50,7 +60,7 @@ terraform import nemo_stack.shop 'shop,RECORDS'   # only if records is set
 terraform apply
 ```
 
-With the import, nemo still knows what is on no Docker, such as a bucket. It only uninstalls it with the last Docker of the stack, so also make it forget the one that is gone, by the identity that `installed_on` had:
+With the import, nemo still knows what is on no Docker, such as a bucket. It only uninstalls it with the last Docker of the stack, so also make it forget the one that is gone, by the identity that `installed_on` had. Do the same for a machine that the stack left before it disappeared. If the resource has no `records`, first set it and apply:
 
 ```shell
 nemo stack rm shop --target swarm:k2x9 --records RECORDS --force

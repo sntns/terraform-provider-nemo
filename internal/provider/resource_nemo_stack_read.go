@@ -46,6 +46,8 @@ func (r *nemoStackResource) Read(ctx context.Context, req resource.ReadRequest, 
 		resp.State.RemoveResource(ctx)
 		return
 	}
+	state.leftTargetIDs = keepRecordedTargets(state.leftTargetIDs, stackRecords)
+	resp.Diagnostics.Append(writePrivateValue(ctx, resp.Private, privateLeftTargetsKey, state.leftTargetIDs)...)
 	resp.Diagnostics.Append(flattenRecords(ctx, stack, stackRecords, &state)...)
 	resp.Diagnostics.Append(saveState(ctx, &state, &resp.State, resp.Identity)...)
 }

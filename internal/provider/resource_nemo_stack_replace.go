@@ -133,8 +133,7 @@ func (r *nemoStackResource) checkReplacementIsNew(ctx context.Context, configura
 		}
 		isRenamed := !newName.Equal(state.Name)
 		for _, targetID := range listInstalledTargets(stackRecords) {
-			isOwnTarget := targetID == state.lastAppliedTargetID() || slices.Contains(state.leftTargetIDs, targetID)
-			if isOwnTarget && !isRenamed {
+			if targetID == state.lastAppliedTargetID() && !isRenamed {
 				continue
 			}
 			diags.AddAttributeError(
@@ -230,8 +229,8 @@ func (r *nemoStackResource) checkNothingIsOnNoTarget(ctx context.Context, config
 	return diags
 }
 
-// warnLeftTargets returns a warning for each target where an update that failed left the
-// stack, if a destroy makes the state forget it.
+// warnLeftTargets returns a warning for each target where the stack stays, because it left it
+// with an update, if a destroy makes the state forget it.
 func (r *nemoStackResource) warnLeftTargets(ctx context.Context, state nemoStackResourceModel) diag.Diagnostics {
 	if len(state.leftTargetIDs) == 0 {
 		return nil
@@ -239,6 +238,10 @@ func (r *nemoStackResource) warnLeftTargets(ctx context.Context, state nemoStack
 	stackRecords, _, err := r.engine.GetRecords(ctx, newStack(r.expandState(state), state.Records, state.RecordsJSON, state.lastAppliedTargetID()))
 	if err != nil {
 		return convertError(err)
+	}
+	uninstalledFromNoTarget := ""
+	if names := listInstallationsOnTarget(stackRecords, records.TargetID{}); len(names) > 0 {
+		uninstalledFromNoTarget = "But it uninstalls " + strings.Join(names, ", ") + ", on no Docker, which the stack there may still use. "
 	}
 	var diags diag.Diagnostics
 	for _, targetID := range state.leftTargetIDs {
@@ -248,8 +251,8 @@ func (r *nemoStackResource) warnLeftTargets(ctx context.Context, state nemoStack
 		}
 		diags.AddWarning(
 			fmt.Sprintf("%s stays on %s, with %s", state.Name.ValueString(), targetID, strings.Join(installationNames, ", ")),
-			fmt.Sprintf("An apply that failed left it there. This plan does not uninstall it, and the state then forgets it. "+
-				"Remove it from there by hand. Or first give the address of this Docker in the provider block and apply: the state then has it, and forgets what is on %s instead.", state.lastAppliedTargetID()),
+			"The stack left this Docker when the address in the provider block changed. This plan does not uninstall it from there, and the state then forgets it. "+
+				uninstalledFromNoTarget+formatLeftTargetAdvice(state.Name.ValueString(), targetID.String()),
 		)
 	}
 	return diags

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/sntns/terraform-provider-nemo/compare/v0.8.2...v0.9.0) (2026-12-30)
+
+
+### Features
+
+* Remember the Docker that a stack left ([529649b](https://github.com/sntns/terraform-provider-nemo/commit/529649bc8083266c426b30bb755d74fcc88a9668))
+
 ## [0.8.2](https://github.com/sntns/terraform-provider-nemo/compare/v0.8.1...v0.8.2) (2026-12-29)
 
 
